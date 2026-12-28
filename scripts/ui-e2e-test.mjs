@@ -1016,6 +1016,38 @@ async function main() {
 
     // 新建自定义提示词并设为全局默认
     await clickFrame('[data-action="add-prompt"]');
+    // 先回归验证系统提示词下拉切换时，描述与预览正文实时同步
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="codex-prompts"]');
+      const sel = form.elements.defaultPresetId;
+      sel.value = 'mechanical_batch';
+      sel.dispatchEvent(new Event('input', { bubbles: true }));
+    `);
+    const mechPreview = await evalFrame(`
+      const form = doc.querySelector('form[data-form="codex-prompts"]');
+      return {
+        value: form.elements.defaultPresetId.value,
+        desc: form.querySelector('[data-prompt-desc]')?.textContent || '',
+        preview: form.querySelector('[data-prompt-preview]')?.textContent || '',
+      };
+    `);
+    assert.equal(mechPreview.value, "mechanical_batch");
+    assert.ok(mechPreview.desc.includes("批处理") && mechPreview.preview.includes("batch-editing"), `切换预设应实时更新预览: ${JSON.stringify(mechPreview)}`);
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="codex-prompts"]');
+      const sel = form.elements.defaultPresetId;
+      sel.value = 'system_default';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    const nativePreview = await evalFrame(`
+      const form = doc.querySelector('form[data-form="codex-prompts"]');
+      return {
+        value: form.elements.defaultPresetId.value,
+        preview: form.querySelector('[data-prompt-preview]')?.textContent || '',
+      };
+    `);
+    assert.equal(nativePreview.value, "system_default");
+    assert.ok(nativePreview.preview.includes("原生默认"), `切回原生默认应同步恢复原生提示词说明: ${JSON.stringify(nativePreview)}`);
     await evalFrame(`
       const form = doc.querySelector('form[data-form="prompt-editor"]');
       form.elements.name.value = '严格代码审查';
@@ -1079,6 +1111,22 @@ async function main() {
     await sleep(250);
     assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.routing.taskRoutes.review.target;`), "capability");
     assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.routing.taskRoutes.review.promptId;`), "code_review");
+    // 5.2 回归验证：当任务分工路由覆盖标准/机械任务导致 routingPreview.slot === null 时，切回策略页绝不报错
+    await evalFrame(`
+      window.parent.__HOST__.snapshot.routingPreview[0].slot = null;
+      doc.querySelector('[data-action="view"][data-id="routing"]').click();
+    `);
+    await sleep(250);
+    const nullSlotCheck = await evalFrame(`
+      const row = doc.querySelector('[data-routing-preview="standard"]');
+      return { exists: Boolean(row), text: row?.innerText || "" };
+    `);
+    assert.ok(nullSlotCheck.exists && nullSlotCheck.text.includes("任务分工路由"), `slot 为 null 时策略页应正常显示分工路由标签: ${JSON.stringify(nullSlotCheck)}`);
+    await evalFrame(`
+      window.parent.__HOST__.snapshot.routingPreview[0].slot = 'plusPrimary';
+      doc.querySelector('[data-action="view"][data-id="setup"]').click();
+    `);
+    await sleep(200);
     await assertTipHygiene("执行器与设置-双列新卡片");
     assert.equal(await evalFrame(`return doc.querySelectorAll('input[type="checkbox"]:not(.toggle-switch)').length;`), 0, "新增卡片不得出现原生复选框");
     await shot("1440-setup-light.png");

@@ -129,7 +129,7 @@ function modeCard({ t, snapshot, busy, ui }) {
         const row = snapshot.routingPreview?.find((item) => item.key === key);
         const reason = row?.reason ? row.reason.split(" · ").map((part) => t(part)).join(" · ") : t("previewPending");
         return `<div class="routing-preview-row" data-routing-preview="${key}"><strong>${esc(t(`preview${key}`))}</strong>
-          <span>${row && !row.unavailable ? `${esc(t(row.slot))} · ${esc([row.model, row.reasoningEffort].filter(Boolean).join(" × "))}` : esc(t("unavailable"))}</span>
+          <span>${row && !row.unavailable ? `${esc(row.slot ? t(row.slot) : t("任务分工路由"))} · ${esc([row.model, row.reasoningEffort].filter(Boolean).join(" × "))}` : esc(t("unavailable"))}</span>
           <small class="${row?.unavailable ? "negative" : "muted"}">${esc(reason)}</small></div>`;
       }).join("")}
     </div>

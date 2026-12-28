@@ -439,8 +439,8 @@ function codexPromptsCard(ctx) {
       </div>
       ${defaultMode === "system"
         ? `${field(ctx, "codex-prompts", "defaultPresetId", t("promptPresetSelect"), defaultPresetId, { choices: presetOptions, rerender: true })}
-           ${selectedPreset ? `<small class="muted">${esc(selectedPreset[presetDescKey] || "")}</small>` : ""}
-           ${disclosure("prompts:preview", `<span>${esc(t("promptPreviewToggle"))}</span>`, `<pre class="prompt-preview">${previewContent}</pre>`, "custom-rules-fold")}`
+           ${selectedPreset ? `<small class="muted" data-prompt-desc>${esc(selectedPreset[presetDescKey] || "")}</small>` : ""}
+           ${disclosure("prompts:preview", `<span>${esc(t("promptPreviewToggle"))}</span>`, `<pre class="prompt-preview" data-prompt-preview>${previewContent}</pre>`, "custom-rules-fold")}`
         : `${field(ctx, "codex-prompts", "defaultCustomPromptId", t("promptCustomSelect"), defaultCustomPromptId, { choices: customOptions, rerender: true })}
            ${!defaultCustomPromptId ? field(ctx, "codex-prompts", "defaultCustomText", t("promptInlineLabel"), cfg.defaultCustomText, { rows: 3, max: 12000, placeholder: t("promptInlinePlaceholder") }) : ""}`}
       <div class="form-actions">${saveButton(ctx)}</div>

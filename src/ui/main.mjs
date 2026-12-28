@@ -1267,8 +1267,22 @@ root.addEventListener("input", (event) => {
   if (key && element.name && (element.type !== "radio" || element.checked)) {
     ui.forms.set(key, { ...ui.forms.get(key), [element.name]: element.type === "checkbox" ? element.checked : element.value });
     if (key === "provider" && ["baseUrl", "apiKey"].includes(element.name) && ui.probes.delete("editor")) render();
+    if (key === "codex-prompts" && element.name === "defaultPresetId") {
+      syncPromptPresetPreview(form, element.value);
+    }
   }
 });
+
+/** 在不重建 select 节点的情况下，实时同步系统提示词描述与预览正文。 */
+function syncPromptPresetPreview(form, presetId) {
+  const preset = (snapshot.promptPresets ?? []).find((item) => item.id === presetId);
+  if (!preset) return;
+  const descKey = locale() === "en" ? "descriptionEn" : "descriptionZh";
+  const desc = form.querySelector("[data-prompt-desc]");
+  if (desc) desc.textContent = preset[descKey] || "";
+  const preview = form.querySelector("[data-prompt-preview]");
+  if (preview) preview.textContent = preset.content || t("promptNativeNote");
+}
 
 root.addEventListener("change", (event) => {
   const element = event.target;

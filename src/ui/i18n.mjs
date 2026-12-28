@@ -306,7 +306,7 @@ const labels = {
 export function translator(locale) {
   const index = locale === "en" ? 1 : 0;
   return (key, ...args) => {
-    let text = labels[key]?.[index] ?? key;
+    let text = String(labels[key]?.[index] ?? key ?? "");
     // 实时路由依据保留服务端数字，只翻译固定词句，不在界面重新计算规则。
     if (index === 1 && !labels[key] && typeof key === "string") {
       text = key.split(/( · |；)/).map((part) => labels[part]?.[1] ?? part
