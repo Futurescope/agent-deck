@@ -13,10 +13,11 @@ import { loadConfig, saveConfig, sanitizeConfigForClient } from "./core/config_s
 import { DeckDb, nowIso } from "./core/db.mjs";
 import { revertSingleFileChange } from "./core/git_snapshot.mjs";
 import { resolveModelPolicy, syncModelPolicy, triggerBackgroundPolicyRefreshIfStale } from "./core/model_policy.mjs";
-import { previewRoutingMatrix } from "./core/router.mjs";
+import { previewRoutingMatrix, previewTaskRoutingMatrix } from "./core/router.mjs";
 import { getLatestCodexQuota, readAntigravityTaskTelemetry, readAntigravityWindowStats, readCodexThreadTelemetry } from "./core/telemetry.mjs";
 import { checkForUpdates, getCachedUpdateStatus, getInstallState, installUpdate, readPackageVersion } from "./core/updater.mjs";
 import { listGuardrailPresets } from "./guardrails/presets.mjs";
+import { listModelCapabilities, listSystemPromptPresets, listTaskRoles } from "./prompts/presets.mjs";
 import { resolveCodexHome } from "./providers/codex_plus.mjs";
 import { detectAllProviders, testOpenAICompatProvider } from "./providers/openai_compat.mjs";
 import { discoverMagpieModels } from "./providers/magpie_gateway.mjs";
@@ -42,6 +43,28 @@ const slotOverride = z.union([z.string().max(350), z.object({
 const runtimePatch = z.object({
   enabled: z.boolean().optional(), executablePath: z.string().max(4096).optional(), codexHome: z.string().max(4096).optional(),
 }).strict();
+const taskRoutePatch = z.object({
+  target: z.string().max(350).optional(),
+  promptMode: z.enum(["inherit", "system", "custom"]).optional(),
+  promptId: z.string().max(160).optional(),
+  customPrompt: z.string().max(12_000).optional(),
+}).strict();
+const customPromptInput = z.object({
+  id: z.string().max(160).optional(),
+  name: z.string().min(1).max(100),
+  description: z.string().max(300).optional(),
+  content: z.string().min(1).max(12_000),
+}).strict();
+const modelProfilePatch = z.union([
+  z.null(),
+  z.object({
+    capabilities: z.array(z.string().min(1).max(40)).max(20).optional(),
+    notes: z.string().max(300).optional(),
+    promptMode: z.enum(["inherit", "system", "custom"]).optional(),
+    promptId: z.string().max(160).optional(),
+    customPrompt: z.string().max(12_000).optional(),
+  }).strict(),
+]);
 const configPatch = z.object({
   ui: z.object({
     locale: z.enum(["zh-CN", "en"]).optional(), sidebarWidth: z.number().finite().optional(),
@@ -61,7 +84,22 @@ const configPatch = z.object({
       plusPrimary: slotOverride.optional(), plusBoost: slotOverride.optional(), plusEco: slotOverride.optional(),
       plusFlagship: slotOverride.optional(), freeFast: slotOverride.optional(),
     }).strict().optional(),
+    taskRoutes: z.object({
+      implement: taskRoutePatch.optional(),
+      review: taskRoutePatch.optional(),
+      debug: taskRoutePatch.optional(),
+      mechanical: taskRoutePatch.optional(),
+    }).strict().optional(),
   }).strict().optional(),
+  prompts: z.object({
+    defaultMode: z.enum(["system", "custom"]).optional(),
+    defaultPresetId: z.string().max(160).optional(),
+    defaultCustomPromptId: z.string().max(160).optional(),
+    defaultCustomText: z.string().max(12_000).optional(),
+    customPrompts: z.array(customPromptInput).max(50).optional(),
+  }).strict().optional(),
+  modelProfiles: z.record(z.string().min(1).max(320), modelProfilePatch)
+    .refine((obj) => Object.keys(obj).length <= 200, "modelProfiles limit exceeded").optional(),
   runtimes: z.object({ codex: runtimePatch.optional(), claude: runtimePatch.optional() }).strict().optional(),
   providers: z.object({
     codexPlus: z.object({ enabled: z.boolean().optional() }).strict().optional(),
@@ -84,7 +122,7 @@ function publicData(value, secrets) {
   if (Array.isArray(value)) return value.map((item) => publicData(item, secrets));
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
-    if (/^(?:baseline_?json|baseline|providerConfig|pre_?content_?b64|pre_?snapshot_?file)$/i.test(key)) return [];
+    if (/^(?:baseline_?json|baseline|providerConfig|promptContent|pre_?content_?b64|pre_?snapshot_?file)$/i.test(key)) return [];
     const name = redactProviderSecrets(key, secrets);
     if (/^api_?key$/i.test(key)) return [[name, item ? "••••" : ""]];
     return [[name, publicData(item, secrets)]];
@@ -135,6 +173,9 @@ function fitToolResult(value, appOnly, isError = false, opensApp = false) {
   if (value.tasks) value.tasks = value.tasks.slice(0, 12);
   if (value.usage?.byModelEffort) value.usage.byModelEffort = value.usage.byModelEffort.slice(0, 30);
   if (value.modelPolicy?.eligibleModels) value.modelPolicy.eligibleModels = value.modelPolicy.eligibleModels.slice(0, 40);
+  if (Array.isArray(value.promptPresets)) {
+    value.promptPresets = value.promptPresets.map((preset) => ({ ...preset, content: "" }));
+  }
   if (typeof value.updateStatus?.releaseNotes === "string") value.updateStatus.releaseNotes = value.updateStatus.releaseNotes.slice(0, 1200);
   frame = render();
   if (frame !== overflow) return frame;
@@ -330,7 +371,9 @@ export function createDeckServer({ dataDir }) {
       } : null,
       quotaOverview: { codex: liveCodexQuota, antigravity: readAntigravityWindowStats() },
       routingPreview: previewRoutingMatrix({ config, quota: liveCodexQuota, policy }),
+      taskRoutingPreview: previewTaskRoutingMatrix({ config, quota: liveCodexQuota, policy }),
       modelPolicy: policy, config: sanitizeConfigForClient(config), guardrailPresets: listGuardrailPresets(),
+      promptPresets: listSystemPromptPresets(), taskRoles: listTaskRoles(), modelCapabilities: listModelCapabilities(),
       messages,
       events: selected ? db.listRecentEvents(selected.id, 60) : [],
       fileChanges: selected ? db.listFileChanges(selected.id) : [],
@@ -354,6 +397,9 @@ export function createDeckServer({ dataDir }) {
     taskKind: z.enum(["implement", "review", "debug", "mechanical"]).optional(),
     provider: id.optional(), profile: id.optional(), model: z.string().min(1).max(300).optional(),
     reasoningEffort: z.string().min(1).max(20).optional(), maxRounds: z.number().int().min(1).max(20).optional(),
+    promptMode: z.enum(["system", "custom"]).optional(),
+    promptId: z.string().min(1).max(160).optional(),
+    customPrompt: z.string().max(12_000).optional(),
     antigravityTaskId: id.optional(),
   }, async (input) => {
     const task = await runner.dispatchNewTask(input);

@@ -19,6 +19,7 @@ const ui = {
   search: { tasks: "", files: "", models: "" }, taskFilter: "all", fileFilter: "all", timelineFilter: "all",
   requestedTask: undefined, diffs: new Map(), diffSignatures: new Map(), cancelling: new Set(),
   forms: new Map(), models: null, provider: null, probes: new Map(), environment: null,
+  promptEditor: null, modelProfileKey: "", modelProfileCaps: null,
 };
 
 let snapshot = { tasks: [] };
@@ -1052,7 +1053,60 @@ const actions = {
     if (ui.provider === id) openProvider(null);
     toast(t("saved"));
   }),
+  "add-prompt": () => openPromptEditor(""),
+  "edit-prompt": (id) => openPromptEditor(id),
+  "close-prompt": () => openPromptEditor(null),
+  "delete-prompt": (id) => perform("config", async () => {
+    const list = snapshot.config.prompts?.customPrompts ?? [];
+    const target = list.find((item) => item.id === id);
+    if (!target || !await confirmAction(t("promptDeleteConfirm", target.name), t("remove"))) return;
+    await saveConfig({ prompts: { customPrompts: list.filter((item) => item.id !== id) } });
+    if (ui.promptEditor === id) openPromptEditor(null);
+    toast(t("saved"));
+  }),
+  "edit-model-profile": (key) => openModelProfile(key),
+  "close-model-profile": () => openModelProfile(""),
+  "toggle-model-cap": (capId) => {
+    if (!ui.modelProfileKey || !capId) return;
+    const entry = snapshot.config.modelProfiles?.[ui.modelProfileKey] ?? {};
+    ui.modelProfileCaps = new Set(ui.modelProfileCaps ?? entry.capabilities ?? []);
+    if (ui.modelProfileCaps.has(capId)) ui.modelProfileCaps.delete(capId);
+    else ui.modelProfileCaps.add(capId);
+    render();
+  },
+  "clear-model-profile": (key) => perform("config", async () => {
+    const target = key || ui.modelProfileKey;
+    if (!target || !await confirmAction(t("clearProfileConfirm", target), t("clearProfile"))) return;
+    await saveConfig({ modelProfiles: { [target]: null } });
+    if (ui.modelProfileKey === target) openModelProfile("");
+    toast(t("saved"));
+  }),
+  "goto-setup-routes": () => {
+    ui.view = "setup";
+    render();
+    requestAnimationFrame(() => {
+      const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      root.querySelector('[data-scroll-anchor="task-routes"]')?.scrollIntoView({ block: "start", behavior: reduced ? "auto" : "smooth" });
+    });
+  },
 };
+
+/** 打开自定义提示词编辑器或清空草稿。 */
+function openPromptEditor(id) {
+  ui.promptEditor = id;
+  ui.forms.delete("prompt-editor");
+  render();
+  if (id !== null) root.querySelector('[data-focus-key="prompt-editor:name"]')?.focus();
+}
+
+/** 打开或关闭单个模型的能力与专属提示词编辑器。 */
+function openModelProfile(key) {
+  ui.modelProfileKey = key || "";
+  const entry = ui.modelProfileKey ? snapshot.config.modelProfiles?.[ui.modelProfileKey] : null;
+  ui.modelProfileCaps = ui.modelProfileKey ? new Set(entry?.capabilities ?? []) : null;
+  ui.forms.delete("model-profile");
+  render();
+}
 
 /** 清除受配置变化影响的环境结果，保留其他扫描信息。 */
 function invalidateEnvironment(key) {
@@ -1101,6 +1155,68 @@ async function submitSettings(key, form) {
     } };
   } else if (key === "updates") {
     patch = { ui: { updateMirrorMode: fields.updateMirrorMode.value, customUpdateMirror: fields.customUpdateMirror.value.trim() } };
+  } else if (key === "codex-prompts") {
+    const cfg = snapshot.config.prompts ?? {};
+    const defaultMode = fields.defaultMode?.value === "custom" ? "custom" : "system";
+    patch = {
+      prompts: {
+        defaultMode,
+        defaultPresetId: fields.defaultPresetId?.value ?? cfg.defaultPresetId ?? "system_default",
+        defaultCustomPromptId: fields.defaultCustomPromptId?.value ?? cfg.defaultCustomPromptId ?? "",
+        defaultCustomText: fields.defaultCustomText?.value.trim() ?? cfg.defaultCustomText ?? "",
+      },
+    };
+  } else if (key === "prompt-editor") {
+    const name = fields.name.value.trim();
+    const description = fields.description.value.trim();
+    const content = fields.content.value.trim();
+    if (!name) throw new Error("promptNameRequired");
+    if (!content) throw new Error("promptContentRequired");
+    const list = snapshot.config.prompts?.customPrompts ?? [];
+    const customPrompts = ui.promptEditor
+      ? list.map((item) => item.id === ui.promptEditor ? { id: item.id, name, description, content } : item)
+      : [...list, { name, description, content }];
+    patch = { prompts: { customPrompts } };
+  } else if (key === "model-profile") {
+    const modelKey = ui.modelProfileKey;
+    if (!modelKey) return;
+    const promptMode = fields.promptMode?.value || "inherit";
+    const rawPromptId = promptMode === "inherit" ? "" : (fields.promptId?.value ?? "");
+    const customPrompt = promptMode === "custom" && !rawPromptId ? (fields.customPrompt?.value.trim() ?? "") : "";
+    patch = {
+      modelProfiles: {
+        [modelKey]: {
+          capabilities: [...(ui.modelProfileCaps ?? [])],
+          notes: fields.notes?.value.trim() ?? "",
+          promptMode,
+          promptId: rawPromptId,
+          customPrompt,
+        },
+      },
+    };
+  } else if (key === "task-routes") {
+    const existing = snapshot.config.routing?.taskRoutes ?? {};
+    const taskRoutes = {};
+    for (const roleId of ["implement", "review", "debug", "mechanical"]) {
+      const target = fields[`target_${roleId}`]?.value ?? existing[roleId]?.target ?? "";
+      const encodedPrompt = fields[`prompt_${roleId}`]?.value ?? "inherit";
+      let promptMode = "inherit";
+      let promptId = "";
+      let customPrompt = "";
+      if (encodedPrompt.startsWith("system:")) {
+        promptMode = "system";
+        promptId = encodedPrompt.slice("system:".length) || "system_default";
+      } else if (encodedPrompt === "custom:__inline__") {
+        promptMode = "custom";
+        promptId = "";
+        customPrompt = fields[`customPrompt_${roleId}`]?.value.trim() ?? existing[roleId]?.customPrompt ?? "";
+      } else if (encodedPrompt.startsWith("custom:")) {
+        promptMode = "custom";
+        promptId = encodedPrompt.slice("custom:".length);
+      }
+      taskRoutes[roleId] = { target, promptMode, promptId, customPrompt };
+    }
+    patch = { routing: { taskRoutes } };
   } else if (key === "provider") {
     const input = providerInput(form);
     const providers = snapshot.config.providers.custom ?? [];
@@ -1116,6 +1232,8 @@ async function submitSettings(key, form) {
   if (ui.forms.get(key) === draft) ui.forms.delete(key);
   if (key === "magpie") invalidateEnvironment("magpie");
   if (key === "runtime") invalidateEnvironment("codex");
+  if (key === "prompt-editor" && !ui.forms.has(key)) openPromptEditor(null);
+  if (key === "model-profile" && !ui.forms.has(key)) openModelProfile("");
   if (key === "provider") {
     ui.probes.delete(ui.provider);
     invalidateEnvironment("custom");
@@ -1158,6 +1276,19 @@ root.addEventListener("change", (event) => {
     const slot = element.dataset.slotOverride;
     const value = element.value;
     void perform("config", () => saveConfig({ routing: { slotOverrides: { [slot]: value } } }));
+    return;
+  }
+  if (element.matches("[data-model-profile-pick]")) {
+    openModelProfile(element.value);
+    return;
+  }
+  if (element.dataset.rerender === "true" && element.form?.dataset.form && element.name) {
+    const key = element.form.dataset.form;
+    const prev = ui.forms.get(key) ?? {};
+    const next = { ...prev, [element.name]: element.type === "checkbox" ? element.checked : element.value };
+    if (key === "model-profile" && element.name === "promptMode") next.promptId = "";
+    ui.forms.set(key, next);
+    render();
     return;
   }
   if (element.matches("[data-task-select]")) void selectTask(element.value);

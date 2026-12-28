@@ -17,6 +17,7 @@ export function routingView(ctx) {
         ${quotaCard(ctx)}
         ${modeCard(ctx)}
         ${matrixCard(ctx)}
+        ${taskRoutingCard(ctx)}
         ${ledgerCard(ctx)}
       </div>
     </div>
@@ -199,6 +200,43 @@ function slotSelect(name, slot, model, snapshot, t, disabled) {
     <option value="" ${!current ? "selected" : ""}>${esc(t("slotAutomatic", model))}</option>${retained}
     ${[...groups].map(([label, options]) => `<optgroup label="${esc(label)}">${options.join("")}</optgroup>`).join("")}</select>
     ${slot?.provider ? `<small>${esc(channelLabel(slot, snapshot, t))}</small>` : ""}`;
+}
+
+/** 展示四类任务分工当前命中的模型与生效提示词，点击按钮可直跳设置页配置。 */
+function taskRoutingCard(ctx) {
+  const { t, snapshot, locale } = ctx;
+  const key = locale === "en" ? "En" : "Zh";
+  const roles = snapshot.taskRoles?.length ? snapshot.taskRoles : [
+    { id: "implement", nameZh: "逻辑编写", nameEn: "Logic Implementation" },
+    { id: "review", nameZh: "代码验收", nameEn: "Acceptance & Review" },
+    { id: "debug", nameZh: "深度排障", nameEn: "Deep Debugging" },
+    { id: "mechanical", nameZh: "批处理 / 单测", nameEn: "Mechanical & Tests" },
+  ];
+  const previews = snapshot.taskRoutingPreview ?? [];
+  const rows = roles.map((role) => {
+    const row = previews.find((item) => item.taskKind === role.id);
+    const title = role[`name${key}`] || t(`taskRole_${role.id}`);
+    const modelText = row && !row.unavailable
+      ? `<strong>${esc([row.model, row.reasoningEffort].filter(Boolean).join(" × ") || "—")}</strong>${row.provider ? `<small>${esc(channelLabel(row, snapshot, t))}</small>` : ""}`
+      : `<span class="negative">${esc(t("unavailable"))}</span>`;
+    const promptText = row && !row.unavailable
+      ? `<strong>${esc(row.promptLabel || t("promptNativeShort"))}</strong>${row.promptSource ? `<small>${esc(t(`promptSource_${row.promptSource}`))}</small>` : ""}`
+      : "—";
+    const rationale = row?.reason ? row.reason.split(" · ").map((part) => t(part)).join(" · ") : t("previewPending");
+    return [
+      `<strong data-task-route-preview="${esc(role.id)}">${esc(title)}</strong>`,
+      modelText,
+      promptText,
+      `<span class="${row?.unavailable ? "negative" : "muted"}">${esc(rationale)}</span>`,
+    ];
+  });
+  return `<section class="card panel full" data-scroll-anchor="task-routing-overview">
+    <div class="panel-heading">
+      <h2 tabindex="0" data-tip="${esc(t("taskRoutingOverviewHelp"))}">${icon("sliders", 17)}${esc(t("taskRoutingOverview"))}</h2>
+      ${button("goto-setup-routes", t("configureTaskRoutes"), { symbol: "setup" })}
+    </div>
+    ${table([t("colTaskRole"), t("modelEffort"), t("colActivePrompt"), t("reason")], rows, "task-routing-table")}
+  </section>`;
 }
 
 /** 消耗账本保留服务端按模型、强度和供应商的分组，以及最近 20 轮记录。 */

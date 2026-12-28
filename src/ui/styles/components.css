@@ -277,6 +277,26 @@ details[open] > summary::before { transform: rotate(135deg); }
 .form-actions.split { justify-content: space-between; }
 .form-grid, .presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 9px; align-items: start; }
 .presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.presets.two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.prompt-preview { padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-canvas); font-size: 11px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
+.prompt-library { display: grid; gap: 6px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.prompt-item, .profile-item { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 6px 9px; padding: 8px 9px; border: 1px solid var(--border-subtle); border-radius: 9px; background: var(--bg-canvas); }
+.prompt-item-meta, .profile-item-meta { flex: 1 1 20ch; display: grid; gap: 3px; min-width: 0; }
+.prompt-item-meta small, .profile-item-meta small { color: var(--muted); overflow-wrap: anywhere; }
+.prompt-item-badges, .cap-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.cap-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+.cap-pill { border-color: var(--border-control); }
+.cap-pill[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-subtle)); }
+.profile-editor, .prompt-editor { display: grid; gap: 8px; margin-top: 8px; padding: 10px; border: 1px solid var(--border-subtle); border-radius: 9px; background: var(--bg-canvas); }
+.profile-editor :is(input, textarea, select):not([type="checkbox"]), .prompt-editor :is(input, textarea, select):not([type="checkbox"]) { background: var(--bg-card); }
+.task-route-block { display: grid; gap: 7px; padding: 10px; border: 1px solid var(--border-subtle); border-radius: 9px; background: var(--bg-canvas); }
+.task-route-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
+.task-route-head strong { font-size: 12px; color: var(--fg); }
+.task-route-block :is(select, textarea) { background: var(--bg-card); }
+.task-route-preview { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.profile-list { display: grid; gap: 6px; margin-top: 9px; }
+.sub-section-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.sub-section-head h3 { font-size: 12px; color: var(--muted); }
 .catalog { display: grid; gap: 7px; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
 .catalog-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 5px; color: var(--muted); font-size: 11px; }
 .catalog-heading strong { color: var(--accent); }

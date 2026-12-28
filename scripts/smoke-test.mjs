@@ -27,7 +27,8 @@ import { buildDefaultConfig, loadConfig, saveConfig, sanitizeConfigForClient } f
 import { DeckDb } from "../src/core/db.mjs";
 import { CodexAdapter, DeckRunner, isWindowsSandboxLockFailure, providerSecrets, summarizeCodexFailure } from "../src/adapters/codex_adapter.mjs";
 import { captureBaseline, collectChangesAfterRun, revertSingleFileChange } from "../src/core/git_snapshot.mjs";
-import { previewRoutingMatrix, resolveRoutingDecision } from "../src/core/router.mjs";
+import { previewRoutingMatrix, previewTaskRoutingMatrix, resolveRoutingDecision } from "../src/core/router.mjs";
+import { resolveCodexPrompt } from "../src/prompts/presets.mjs";
 import { buildFallbackPolicy } from "../src/core/model_policy.mjs";
 import { createTarGz, extractTarGz } from "../src/core/tar_bundle.mjs";
 import { buildCandidateUrls, checkForUpdates, compareVersions, getCachedUpdateStatus, getInstallState, installUpdate, normalizeMirrorPrefix, readPackageVersion } from "../src/core/updater.mjs";
@@ -761,6 +762,98 @@ async function testCodexDiagnostics(tmpBase) {
   }
 }
 
+async function testCodexPromptsAndTaskRouting(tmpBase) {
+  // 1. 验证提示词解析优先级：explicit > task_route > model_profile > global_default，以及原生默认与缺失回退
+  const cfg = buildDefaultConfig();
+  cfg.prompts = {
+    defaultMode: "system",
+    defaultPresetId: "system_default",
+    defaultCustomPromptId: "",
+    defaultCustomText: "",
+    customPrompts: [
+      { id: "p_review", name: "自定义验收", description: "严审", content: "CUSTOM_REVIEW_PROMPT" },
+      { id: "p_model", name: "模型专属", description: "", content: "MODEL_PROMPT_BODY" },
+    ],
+  };
+  cfg.modelProfiles = {
+    "codex-plus:gpt-6.2-sol": { capabilities: ["implement"], notes: "主力", promptMode: "custom", promptId: "p_model", customPrompt: "" },
+    "magpie:auto/deepseek-v4.1-flash": { capabilities: ["review", "mechanical"], notes: "快审", promptMode: "inherit", promptId: "", customPrompt: "" },
+  };
+  cfg.routing.taskRoutes = {
+    implement: { target: "", promptMode: "inherit", promptId: "", customPrompt: "" },
+    review: { target: "capability", promptMode: "custom", promptId: "p_review", customPrompt: "" },
+    debug: { target: "codex-plus:gpt-6.2-astra xhigh", promptMode: "system", promptId: "deep_debug", customPrompt: "" },
+    mechanical: { target: "", promptMode: "inherit", promptId: "", customPrompt: "" },
+  };
+  assert.equal(resolveCodexPrompt({ config: cfg, provider: "codex-plus", model: "gpt-6.2-astra", taskKind: "mechanical" }).content, "");
+  assert.equal(resolveCodexPrompt({ config: cfg, provider: "codex-plus", model: "gpt-6.2-sol", taskKind: "implement" }).content, "MODEL_PROMPT_BODY");
+  assert.equal(resolveCodexPrompt({ config: cfg, provider: "codex-plus", model: "gpt-6.2-sol", taskKind: "review" }).content, "CUSTOM_REVIEW_PROMPT");
+  assert.equal(resolveCodexPrompt({
+    config: cfg, provider: "codex-plus", model: "gpt-6.2-sol", taskKind: "review", explicitCustomPrompt: "EXPLICIT_ONCE",
+  }).content, "EXPLICIT_ONCE");
+  assert.equal(resolveCodexPrompt({
+    config: cfg, provider: "codex-plus", model: "gpt-6.2-sol", taskKind: "review", explicitPromptMode: "system",
+  }).content, "");
+  // 引用已删除的自定义提示词时平滑降级到下一层级
+  const deletedRefCfg = structuredClone(cfg);
+  deletedRefCfg.routing.taskRoutes.review.promptId = "deleted_prompt_id";
+  assert.equal(resolveCodexPrompt({ config: deletedRefCfg, provider: "codex-plus", model: "gpt-6.2-sol", taskKind: "review" }).content, "MODEL_PROMPT_BODY");
+
+  // 2. 验证任务分工路由（指定模型、按能力匹配、free_only 边界）与预览
+  const routingCfg = structuredClone(cfg);
+  routingCfg.providers.magpie.selectedModels = ["auto/deepseek-v4.1-flash"];
+  const policy = {
+    ...buildFallbackPolicy(),
+    slots: {
+      ...buildFallbackPolicy().slots,
+      freeFast: { provider: "magpie", model: "auto/deepseek-v4.1-flash", reasoningEffort: "max", isFreeChannel: true },
+    },
+    eligibleModels: [
+      { provider: "codex-plus", model: "gpt-6.2-sol", efforts: ["medium", "high", "xhigh"], isFreeChannel: false },
+      { provider: "codex-plus", model: "gpt-6.2-astra", efforts: ["high", "xhigh"], isFreeChannel: false },
+      { provider: "magpie", model: "auto/deepseek-v4.1-flash", efforts: ["max"], isFreeChannel: true },
+    ],
+  };
+  const qHealthy = { primary: { usedPercent: 20, resetsAt: Date.now() + 180 * 60_000 }, secondary: { usedPercent: 20, resetsAt: Date.now() + 86_400_000 } };
+  const capDecision = resolveRoutingDecision({ taskKind: "review" }, { config: routingCfg, quota: qHealthy, policy });
+  assert.equal(capDecision.provider, "magpie");
+  assert.equal(capDecision.model, "auto/deepseek-v4.1-flash");
+  assert.equal(capDecision.promptContent, "CUSTOM_REVIEW_PROMPT");
+  assert.equal(capDecision.promptSource, "task_route");
+  const pinnedDecision = resolveRoutingDecision({ taskKind: "debug" }, { config: routingCfg, quota: qHealthy, policy });
+  assert.equal(pinnedDecision.provider, "codex-plus");
+  assert.equal(pinnedDecision.model, "gpt-6.2-astra");
+  assert.equal(pinnedDecision.reasoningEffort, "xhigh");
+  assert.equal(pinnedDecision.promptId, "deep_debug");
+  const freeOnlyCfg = structuredClone(routingCfg);
+  freeOnlyCfg.routing.quotaMode = "free_only";
+  assert.throws(() => resolveRoutingDecision({ taskKind: "debug" }, { config: freeOnlyCfg, quota: qHealthy, policy }), /仅免费模式/);
+  const taskPreviews = previewTaskRoutingMatrix({ config: routingCfg, quota: qHealthy, policy });
+  assert.deepEqual(taskPreviews.map((item) => item.taskKind), ["implement", "review", "debug", "mechanical"]);
+  assert.ok(taskPreviews.every((item) => !Object.hasOwn(item, "promptContent") && !Object.hasOwn(item, "providerConfig")));
+
+  // 3. 用临时 Node CLI 验证 developer_instructions 仅在非原生默认提示词时注入
+  const cli = path.join(tmpBase, "prompt-argv-cli.mjs");
+  const argvLog = path.join(tmpBase, "prompt-argv.json");
+  fs.writeFileSync(cli, `
+    import fs from "node:fs";
+    fs.writeFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)), "utf8");
+    process.stdin.resume();
+    process.stdin.on("end", () => {
+      process.stdout.write(JSON.stringify({ type: "turn.completed", usage: {} }) + "\\n");
+    });
+  `, "utf8");
+  const adapter = new CodexAdapter();
+  adapter.detect = async () => ({ available: true, isJsEntry: true, executablePath: cli, codexHome: tmpBase });
+  const baseTask = { title: "提示词注入测试", provider: "codex-plus", model: "gpt-6.2-sol", repoPath: tmpBase, sandbox: "read-only", allowedPaths: [], currentRound: 1, maxRounds: 1 };
+  await adapter.run(baseTask, "hello", false, { config: cfg, promptContent: "" });
+  const nativeArgs = JSON.parse(fs.readFileSync(argvLog, "utf8"));
+  assert.ok(!nativeArgs.some((arg) => arg.includes("developer_instructions=")), "原生默认不得注入 developer_instructions");
+  await adapter.run(baseTask, "hello", false, { config: cfg, promptContent: "INJECTED_PROMPT_TEXT" });
+  const customArgs = JSON.parse(fs.readFileSync(argvLog, "utf8"));
+  assert.ok(customArgs.some((arg) => arg === 'developer_instructions="INJECTED_PROMPT_TEXT"'), "自定义/预设提示词必须通过 -c developer_instructions 注入");
+}
+
 async function main() {
   testCodexMcpApprovalEvents();
   testCodexFailureSummaries();
@@ -772,6 +865,7 @@ async function main() {
   let client = null;
 
   try {
+    await testCodexPromptsAndTaskRouting(tmpBase);
     await testWindowsSandboxStderr(tmpBase);
     await testCodexDiagnostics(tmpBase);
     // 1. 看板 HTML 单文件与无外链 CSP 校验
@@ -1096,6 +1190,49 @@ async function main() {
       const invalid = await client.callTool({ name: "ui_save_config", arguments: { patch: { routing: { balancedThresholds } } } });
       assert.ok(invalid.isError, "阈值 Schema 必须拒绝越界、小数、字符串和未知字段");
     }
+
+    // 验证提示词库、模型能力画像与任务分工路由持久化及严格 Schema 校验
+    assert.ok(Array.isArray(openRes.structuredContent.promptPresets) && openRes.structuredContent.promptPresets.length >= 5);
+    assert.deepEqual(openRes.structuredContent.taskRoles.map((r) => r.id), ["implement", "review", "debug", "mechanical"]);
+    assert.ok(Array.isArray(openRes.structuredContent.modelCapabilities) && openRes.structuredContent.modelCapabilities.length >= 6);
+    assert.deepEqual(openRes.structuredContent.taskRoutingPreview.map((r) => r.taskKind), ["implement", "review", "debug", "mechanical"]);
+    assert.ok(!JSON.stringify(openRes.structuredContent.taskRoutingPreview).includes("promptContent"));
+    const promptSaveRes = await client.callTool({
+      name: "ui_save_config",
+      arguments: {
+        patch: {
+          prompts: {
+            defaultMode: "system",
+            defaultPresetId: "logic_implement",
+            customPrompts: [{ id: "qa_1", name: "QA 审查", description: "测试", content: "Check edge cases." }],
+          },
+          modelProfiles: {
+            "codex-plus:gpt-6.2-sol": { capabilities: ["implement", "review"], notes: "主力", promptMode: "custom", promptId: "qa_1", customPrompt: "" },
+          },
+          routing: {
+            taskRoutes: {
+              review: { target: "capability", promptMode: "custom", promptId: "qa_1", customPrompt: "" },
+            },
+          },
+        },
+      },
+    });
+    assert.ok(!promptSaveRes.isError, "提示词/画像/分工路由保存应成功");
+    assert.equal(promptSaveRes.structuredContent.config.prompts.defaultPresetId, "logic_implement");
+    assert.equal(promptSaveRes.structuredContent.config.prompts.customPrompts[0].id, "qa_1");
+    assert.deepEqual(promptSaveRes.structuredContent.config.modelProfiles["codex-plus:gpt-6.2-sol"].capabilities, ["implement", "review"]);
+    assert.equal(promptSaveRes.structuredContent.config.routing.taskRoutes.review.target, "capability");
+    const clearProfileRes = await client.callTool({
+      name: "ui_save_config",
+      arguments: { patch: { modelProfiles: { "codex-plus:gpt-6.2-sol": null } } },
+    });
+    assert.ok(!clearProfileRes.isError);
+    assert.equal(Object.hasOwn(clearProfileRes.structuredContent.config.modelProfiles, "codex-plus:gpt-6.2-sol"), false);
+    const badPromptRes = await client.callTool({
+      name: "ui_save_config",
+      arguments: { patch: { prompts: { unknownField: true } } },
+    });
+    assert.ok(badPromptRes.isError, "prompts Schema 必须拒绝未知字段");
 
     const modeRes = await client.callTool({ name: "ui_set_quota_mode", arguments: { mode: "free_only" } });
     assert.ok(!modeRes.isError);

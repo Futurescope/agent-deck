@@ -12,10 +12,89 @@
 import fs from "node:fs";
 import path from "node:path";
 import { normalizePresetId } from "../guardrails/presets.mjs";
+import { isValidCapability, normalizePromptId } from "../prompts/presets.mjs";
 import { normalizeMirrorPrefix } from "./updater.mjs";
 
 const CONFIG_FILENAME = "config.json";
 const UPDATE_MIRROR_MODES = new Set(["auto", "direct", "mirror"]);
+const PROMPT_MODES = new Set(["inherit", "system", "custom"]);
+const TASK_ROUTE_KEYS = ["implement", "review", "debug", "mechanical"];
+
+/** 归一化任务分工路由配置，确保四个标准角色键结构稳定。 */
+export function normalizeTaskRoutes(raw = {}) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const key of TASK_ROUTE_KEYS) {
+    const entry = src[key] && typeof src[key] === "object" && !Array.isArray(src[key]) ? src[key] : {};
+    const promptMode = PROMPT_MODES.has(entry.promptMode) ? entry.promptMode : "inherit";
+    out[key] = {
+      target: String(entry.target || "").trim().slice(0, 350),
+      promptMode,
+      promptId: promptMode === "inherit" ? "" : String(entry.promptId || "").trim().slice(0, 160),
+      customPrompt: promptMode === "custom" ? String(entry.customPrompt || "").trim().slice(0, 12_000) : "",
+    };
+  }
+  return out;
+}
+
+/** 归一化全局 Codex CLI 提示词设置与自定义提示词库。 */
+export function normalizePromptsConfig(raw = {}) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const defaultMode = src.defaultMode === "custom" ? "custom" : "system";
+  const seen = new Set();
+  const customPrompts = [];
+  if (Array.isArray(src.customPrompts)) {
+    for (let index = 0; index < src.customPrompts.length && customPrompts.length < 50; index++) {
+      const item = src.customPrompts[index];
+      if (!item || typeof item !== "object") continue;
+      const name = String(item.name || "").trim().slice(0, 100);
+      const content = String(item.content || "").trim().slice(0, 12_000);
+      if (!name || !content) continue;
+      let id = String(item.id || "").trim().slice(0, 160);
+      if (!id || seen.has(id)) {
+        let suffix = index;
+        do {
+          id = `prompt_${Date.now().toString(36)}_${suffix++}`;
+        } while (seen.has(id));
+      }
+      seen.add(id);
+      customPrompts.push({
+        id,
+        name,
+        description: String(item.description || "").trim().slice(0, 300),
+        content,
+      });
+    }
+  }
+  return {
+    defaultMode,
+    defaultPresetId: normalizePromptId(src.defaultPresetId),
+    defaultCustomPromptId: String(src.defaultCustomPromptId || "").trim().slice(0, 160),
+    defaultCustomText: String(src.defaultCustomText || "").trim().slice(0, 12_000),
+    customPrompts,
+  };
+}
+
+/** 归一化模型能力与专属提示词画像，自动剔除空条目与 null 删除项。 */
+export function normalizeModelProfiles(raw = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (Object.keys(out).length >= 200) break;
+    const cleanKey = String(key || "").trim().slice(0, 320);
+    if (!cleanKey || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const capabilities = Array.isArray(value.capabilities)
+      ? [...new Set(value.capabilities.map((cap) => String(cap || "").trim()).filter(isValidCapability))]
+      : [];
+    const notes = String(value.notes || "").trim().slice(0, 300);
+    const promptMode = PROMPT_MODES.has(value.promptMode) ? value.promptMode : "inherit";
+    const promptId = promptMode === "inherit" ? "" : String(value.promptId || "").trim().slice(0, 160);
+    const customPrompt = promptMode === "custom" ? String(value.customPrompt || "").trim().slice(0, 12_000) : "";
+    if (!capabilities.length && !notes && promptMode === "inherit") continue;
+    out[cleanKey] = { capabilities, notes, promptMode, promptId, customPrompt };
+  }
+  return out;
+}
 
 /**
  * 将本地旧配置归一化为剩余百分比；经济线启用时，免费线不得高于经济线。
@@ -64,7 +143,11 @@ export function buildDefaultConfig() {
         plusEco: "",
         freeFast: "",
       },
+      // 按任务分工指定模型（"" 自动，"capability" 按模型能力匹配，或 "provider:model [effort]"）与提示词
+      taskRoutes: normalizeTaskRoutes(),
     },
+    prompts: normalizePromptsConfig(),
+    modelProfiles: {},
     runtimes: {
       codex: {
         enabled: true,
@@ -150,6 +233,9 @@ export function loadConfig(dataDir) {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
     const merged = deepMerge(defaults, parsed);
     merged.routing.balancedThresholds = normalizeBalancedThresholds(merged.routing.balancedThresholds);
+    merged.routing.taskRoutes = normalizeTaskRoutes(merged.routing.taskRoutes);
+    merged.prompts = normalizePromptsConfig(merged.prompts);
+    merged.modelProfiles = normalizeModelProfiles(merged.modelProfiles);
     merged.guardrails.activePreset = normalizePresetId(merged.guardrails?.activePreset);
     merged.ui.updateMirrorMode = UPDATE_MIRROR_MODES.has(merged.ui.updateMirrorMode) ? merged.ui.updateMirrorMode : "auto";
     merged.ui.customUpdateMirror = normalizeMirrorPrefix(merged.ui.customUpdateMirror);
@@ -170,6 +256,9 @@ export function saveConfig(dataDir, patch = {}) {
   const current = loadConfig(dataDir);
   const next = deepMerge(current, patch);
   next.routing.balancedThresholds = normalizeBalancedThresholds(next.routing.balancedThresholds);
+  next.routing.taskRoutes = normalizeTaskRoutes(next.routing.taskRoutes);
+  next.prompts = normalizePromptsConfig(next.prompts);
+  next.modelProfiles = normalizeModelProfiles(next.modelProfiles);
 
   // 对 custom 列表特殊处理：若前端回传占位掩码 "••••" 则保留原真实 apiKey，防止误覆盖
   if (Array.isArray(patch?.providers?.custom)) {

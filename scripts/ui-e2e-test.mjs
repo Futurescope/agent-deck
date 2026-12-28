@@ -18,7 +18,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { previewRoutingMatrix } from "../src/core/router.mjs";
+import { previewRoutingMatrix, previewTaskRoutingMatrix } from "../src/core/router.mjs";
+import { listModelCapabilities, listSystemPromptPresets, listTaskRoles } from "../src/prompts/presets.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -152,7 +153,28 @@ function buildMockData() {
     config: {
       schemaVersion: 2,
       ui: { locale: "zh-CN", sidebarWidth: 268, sidebarCollapsed: false, pollRunningMs: 3000, pollIdleMs: 15000 },
-      routing: { quotaMode: "burst", balancedThresholds: { ecoRemainingPercent: 25, freeRemainingPercent: 10 }, parallaxUrl: "https://parallax.zzz.sd/", parallaxSyncTtlHours: 72, activeAdapter: "codex", slotOverrides: {} },
+      routing: {
+        quotaMode: "burst",
+        balancedThresholds: { ecoRemainingPercent: 25, freeRemainingPercent: 10 },
+        parallaxUrl: "https://parallax.zzz.sd/",
+        parallaxSyncTtlHours: 72,
+        activeAdapter: "codex",
+        slotOverrides: {},
+        taskRoutes: {
+          implement: { target: "", promptMode: "inherit", promptId: "", customPrompt: "" },
+          review: { target: "", promptMode: "inherit", promptId: "", customPrompt: "" },
+          debug: { target: "", promptMode: "inherit", promptId: "", customPrompt: "" },
+          mechanical: { target: "", promptMode: "inherit", promptId: "", customPrompt: "" },
+        },
+      },
+      prompts: {
+        defaultMode: "system",
+        defaultPresetId: "system_default",
+        defaultCustomPromptId: "",
+        defaultCustomText: "",
+        customPrompts: [],
+      },
+      modelProfiles: {},
       runtimes: { codex: { enabled: true, executablePath: "", codexHome: "" }, claude: { enabled: false, executablePath: "" } },
       providers: {
         codexPlus: { enabled: true },
@@ -166,6 +188,9 @@ function buildMockData() {
       { id: "no-build", nameZh: "仅编辑不构建（IDE 托管编译）", nameEn: "Edit-Only (No Heavy Builds)", descriptionZh: "禁止 Worker 跑重型编译或长驻服务，由 IDE 统一构建", descriptionEn: "Leave heavy builds and dev servers to your IDE", ruleCount: 4 },
       { id: "strict-review", nameZh: "严格只读审计", nameEn: "Strict Read-Only Audit", descriptionZh: "禁止修改工作区文件，仅输出带文件与行号证据的问题清单", descriptionEn: "Zero file edits; evidence-backed audit findings only", ruleCount: 3 },
     ],
+    promptPresets: listSystemPromptPresets(),
+    taskRoles: listTaskRoles(),
+    modelCapabilities: listModelCapabilities(),
     messages: [
       { id: "m1", round: 1, sender: "orchestrator", kind: "brief", content: "梳理多渠道调度入口，把同一份执行结果展示在工单台和历史账本中。\n\n仅允许编辑指定路径。", createdAt: timelineAt(0) },
       { id: "m2", round: 1, sender: "worker", kind: "message", content: "已读取工单和现有入口。", createdAt: timelineAt(2) },
@@ -234,6 +259,7 @@ function buildMockData() {
       quota: snapshot.quotaOverview.codex, policy: snapshot.modelPolicy, now: Date.parse(now) }),
   ]));
   snapshot.routingPreview = previewByMode.burst;
+  snapshot.taskRoutingPreview = previewTaskRoutingMatrix({ config: snapshot.config, quota: snapshot.quotaOverview.codex, policy: snapshot.modelPolicy, now: Date.parse(now) });
   return { snapshot, environmentStatus, closedTimeline, previewByMode };
 }
 
@@ -329,7 +355,11 @@ window.addEventListener("message", (evt) => {
       if (p.ui) Object.assign(hostState.snapshot.config.ui, p.ui);
       if (p.routing) {
         const previousOverrides = hostState.snapshot.config.routing.slotOverrides;
+        const previousTaskRoutes = hostState.snapshot.config.routing.taskRoutes;
         Object.assign(hostState.snapshot.config.routing, p.routing);
+        if (p.routing.taskRoutes) {
+          hostState.snapshot.config.routing.taskRoutes = { ...previousTaskRoutes, ...p.routing.taskRoutes };
+        }
         if (p.routing.slotOverrides) {
           hostState.snapshot.config.routing.slotOverrides = { ...previousOverrides, ...p.routing.slotOverrides };
           for (const [slot, value] of Object.entries(p.routing.slotOverrides)) {
@@ -344,6 +374,39 @@ window.addEventListener("message", (evt) => {
             if (slot) Object.assign(row, { model: slot.model, reasoningEffort: slot.reasoningEffort, provider: slot.provider });
           }
         }
+      }
+      if (p.prompts) {
+        Object.assign(hostState.snapshot.config.prompts, p.prompts);
+        if (Array.isArray(p.prompts.customPrompts)) {
+          hostState.snapshot.config.prompts.customPrompts = p.prompts.customPrompts.map((item, idx) => ({
+            id: item.id || ("prompt_" + Date.now().toString(36) + "_" + idx),
+            name: item.name,
+            description: item.description || "",
+            content: item.content,
+          }));
+        }
+      }
+      if (p.modelProfiles) {
+        const nextProfiles = { ...(hostState.snapshot.config.modelProfiles || {}) };
+        for (const [key, val] of Object.entries(p.modelProfiles)) {
+          if (val === null) delete nextProfiles[key];
+          else nextProfiles[key] = val;
+        }
+        hostState.snapshot.config.modelProfiles = nextProfiles;
+      }
+      if (p.prompts || p.modelProfiles || p.routing?.taskRoutes) {
+        const routes = hostState.snapshot.config.routing.taskRoutes || {};
+        hostState.snapshot.taskRoutingPreview = hostState.snapshot.taskRoutingPreview.map((row) => {
+          const r = routes[row.taskKind] || {};
+          const promptLabel = r.promptMode === "custom"
+            ? (hostState.snapshot.config.prompts.customPrompts.find((c) => c.id === r.promptId)?.name || "自定义提示词")
+            : r.promptMode === "system"
+              ? (hostState.snapshot.promptPresets.find((c) => c.id === r.promptId)?.nameZh || "Codex 原生默认")
+              : hostState.snapshot.config.prompts.defaultMode === "custom"
+                ? (hostState.snapshot.config.prompts.customPrompts.find((c) => c.id === hostState.snapshot.config.prompts.defaultCustomPromptId)?.name || "自定义提示词")
+                : (hostState.snapshot.promptPresets.find((c) => c.id === hostState.snapshot.config.prompts.defaultPresetId)?.nameZh || "Codex 原生默认");
+          return { ...row, promptLabel };
+        });
       }
       if (p.guardrails) Object.assign(hostState.snapshot.config.guardrails, p.guardrails);
       if (p.providers?.magpie) Object.assign(hostState.snapshot.config.providers.magpie, p.providers.magpie);
@@ -534,7 +597,7 @@ async function main() {
     const assertNoHorizontalOverflow = async (label) => {
       const overflows = await evalFrame(`
         const bad = [];
-        const candidates = [doc.documentElement, doc.body, ...doc.querySelectorAll("aside, .task-sidebar, .task-list, nav, .rail, header, .view-header, .shell, .workspace, .task-detail, .global-view, .view-scroll, .global-grid, .panel, [data-plugin-health], [data-plugin-health] + .facts, [data-plugin-issue], .setting-row, .presets, .quota-rings, .responsive-table, .timeline-toolbar, .timeline-stream, .timeline-card, .timeline-card .markdown, .update-channel-form, .update-dialog[open], .update-dialog[open] .update-dialog-foot")];
+        const candidates = [doc.documentElement, doc.body, ...doc.querySelectorAll("aside, .task-sidebar, .task-list, nav, .rail, header, .view-header, .shell, .workspace, .task-detail, .global-view, .view-scroll, .global-grid, .setup-columns, .setup-col, .prompts-card, .model-profiles-card, .task-routes-card, .panel, [data-plugin-health], [data-plugin-health] + .facts, [data-plugin-issue], .setting-row, .presets, .quota-rings, .responsive-table, .timeline-toolbar, .timeline-stream, .timeline-card, .timeline-card .markdown, .update-channel-form, .update-dialog[open], .update-dialog[open] .update-dialog-foot")];
         for (const el of candidates) {
           const st = getComputedStyle(el);
           if (st.display === "none" || el.clientWidth === 0) continue;
@@ -804,6 +867,7 @@ async function main() {
       assert.equal(await evalFrame(`return doc.querySelector('[data-routing-slot="${slot}"]').getAttribute('tabindex');`), "0");
     }
     assert.equal(await evalFrame(`return doc.querySelectorAll('[data-routing-preview]').length;`), 3);
+    assert.equal(await evalFrame(`return doc.querySelectorAll('[data-task-route-preview]').length;`), 4);
     assert.equal(await evalFrame(`return doc.querySelector('[data-routing-slot="plusPrimary"]').parentElement.querySelector('.routing-active')?.textContent;`), "当前生效");
     await assertHoverTip(".quota-rings .quota-meter:nth-child(1)");
     await assertHoverTip(".quota-rings .quota-meter:nth-child(2)");
@@ -937,6 +1001,86 @@ async function main() {
     await evalFrame(`doc.activeElement?.blur?.(); doc.querySelector('.custom-rules-fold').open = false;`);
     await sleep(200);
     await assertNoHorizontalOverflow("1440px-setup");
+    // 5.1 核验设置页双列卡片布局、提示词库、模型能力画像与任务分工路由交互
+    const layoutMetrics = await evalFrame(`
+      const cols = doc.querySelectorAll('.setup-columns > .setup-col');
+      const wrap = doc.querySelector('.setup-columns').getBoundingClientRect();
+      const left = cols[0].getBoundingClientRect();
+      const right = cols[1].getBoundingClientRect();
+      const widestCard = Math.max(...[...doc.querySelectorAll('.setup-col > .card')].map(c => c.getBoundingClientRect().width));
+      return { colCount: cols.length, sideBySide: right.left > left.left + 100, wrapW: wrap.width, widestCard };
+    `);
+    assert.equal(layoutMetrics.colCount, 2, "设置页应渲染双列容器");
+    assert.equal(layoutMetrics.sideBySide, true, "1440px 下两列卡片应并排显示");
+    assert.ok(layoutMetrics.widestCard <= layoutMetrics.wrapW * 0.55, `设置页不应再有跨整行的超长卡片: ${JSON.stringify(layoutMetrics)}`);
+
+    // 新建自定义提示词并设为全局默认
+    await clickFrame('[data-action="add-prompt"]');
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="prompt-editor"]');
+      form.elements.name.value = '严格代码审查';
+      form.elements.description.value = '检查边界与安全问题';
+      form.elements.content.value = 'Focus on correctness and edge cases.';
+      form.requestSubmit();
+    `);
+    await sleep(250);
+    assert.ok(await evalFrame(`return doc.querySelector('.prompts-card').innerText.includes('严格代码审查');`), "新建自定义提示词应立即显示在列表中");
+
+    await evalFrame(`
+      const radio = doc.querySelector('form[data-form="codex-prompts"] input[value="custom"]');
+      radio.checked = true;
+      radio.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await sleep(150);
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="codex-prompts"]');
+      const customId = form.elements.defaultCustomPromptId.options[1]?.value || '';
+      form.elements.defaultCustomPromptId.value = customId;
+      form.requestSubmit();
+    `);
+    await sleep(250);
+    assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.prompts.defaultMode;`), "custom", "全局提示词模式应保存为 custom");
+
+    // 配置单个模型的能力标签与专属提示词
+    await evalFrame(`
+      const pick = doc.querySelector('[data-model-profile-pick]');
+      pick.value = 'codex-plus:gpt-6.2-sol';
+      pick.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await sleep(150);
+    await clickFrame('[data-action="toggle-model-cap"][data-id="implement"]');
+    await clickFrame('[data-action="toggle-model-cap"][data-id="review"]');
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="model-profile"]');
+      form.elements.notes.value = '主力逻辑与验收';
+      form.elements.promptMode.value = 'system';
+      form.elements.promptMode.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await sleep(150);
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="model-profile"]');
+      form.elements.promptId.value = 'logic_implement';
+      form.requestSubmit();
+    `);
+    await sleep(250);
+    assert.deepEqual(
+      await evalFrame(`return window.parent.__HOST__.snapshot.config.modelProfiles['codex-plus:gpt-6.2-sol'].capabilities;`),
+      ["implement", "review"],
+      "模型能力标签应正确保存",
+    );
+
+    // 配置任务分工路由（验收角色 -> 按能力匹配 + 系统提示词）
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="task-routes"]');
+      form.elements.target_review.value = 'capability';
+      form.elements.prompt_review.value = 'system:code_review';
+      form.requestSubmit();
+    `);
+    await sleep(250);
+    assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.routing.taskRoutes.review.target;`), "capability");
+    assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.routing.taskRoutes.review.promptId;`), "code_review");
+    await assertTipHygiene("执行器与设置-双列新卡片");
+    assert.equal(await evalFrame(`return doc.querySelectorAll('input[type="checkbox"]:not(.toggle-switch)').length;`), 0, "新增卡片不得出现原生复选框");
     await shot("1440-setup-light.png");
     await evalFrame(`const s = doc.querySelector('[data-scroll-key="setup"]'); if (s) s.scrollTop = s.scrollHeight;`);
     await sleep(200);

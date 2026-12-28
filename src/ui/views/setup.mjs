@@ -1,6 +1,22 @@
 import { button, disclosure, empty, esc, facts, icon, search } from "../components/common.mjs";
+import { channelLabel } from "../components/inspector.mjs";
 
-/** 全局设置使用独立表单，界面草稿在快照刷新或切换视图时保留。 */
+const FALLBACK_TASK_ROLES = [
+  { id: "implement", nameZh: "逻辑编写", nameEn: "Logic Implementation" },
+  { id: "review", nameZh: "代码验收", nameEn: "Acceptance & Review" },
+  { id: "debug", nameZh: "深度排障", nameEn: "Deep Debugging" },
+  { id: "mechanical", nameZh: "批处理 / 单测", nameEn: "Mechanical & Tests" },
+];
+const FALLBACK_CAPABILITIES = [
+  { id: "implement", nameZh: "逻辑编写", nameEn: "Implementation" },
+  { id: "review", nameZh: "代码验收", nameEn: "Code Review" },
+  { id: "debug", nameZh: "深度排障", nameEn: "Debugging" },
+  { id: "mechanical", nameZh: "单测/批处理", nameEn: "Batch & Tests" },
+  { id: "architecture", nameZh: "架构设计", nameEn: "Architecture" },
+  { id: "frontend", nameZh: "前端/UI", nameEn: "Frontend & UI" },
+];
+
+/** 全局设置采用均衡双列卡片布局，界面草稿在快照刷新或切换视图时保留。 */
 export function setupView(ctx) {
   const { t, snapshot, busy } = ctx;
   const config = snapshot.config;
@@ -9,7 +25,20 @@ export function setupView(ctx) {
       ${button("scan", t(busy("scan") ? "scanning" : "scan"), { symbol: "bolt", kind: "primary", disabled: !config || busy("scan") || busy("config") })}
     </div></header>
     <div class="view-scroll global-scroll" data-scroll-key="setup">
-      ${config ? `<div class="global-grid setup-grid">${runtimes(ctx)}${magpie(ctx)}${customProviders(ctx)}${guardrails(ctx)}${updatesCard(ctx)}</div>`
+      ${config ? `<div class="setup-columns">
+        <div class="setup-col">
+          ${runtimes(ctx)}
+          ${codexPromptsCard(ctx)}
+          ${guardrails(ctx)}
+          ${updatesCard(ctx)}
+        </div>
+        <div class="setup-col">
+          ${magpie(ctx)}
+          ${customProviders(ctx)}
+          ${modelProfilesCard(ctx)}
+          ${taskRoutesCard(ctx)}
+        </div>
+      </div>`
         : `<section class="card">${empty(t("loading"))}</section>`}
     </div>
   </section>`;
@@ -17,12 +46,12 @@ export function setupView(ctx) {
 
 /** 表单控件使用同一草稿键和可访问标签，密码框仅显示是否已有保存值。 */
 function field(ctx, form, name, label, fallback, options = {}) {
-  const { type = "text", max, required, placeholder, choices, rows } = options;
+  const { type = "text", max, required, placeholder, choices, rows, rerender } = options;
   const value = ctx.ui.forms.get(form)?.[name] ?? fallback ?? "";
   const helpKey = `${name}Help`;
   const help = ctx.t(helpKey);
   const hint = help === helpKey || help === label ? "" : ` data-tip="${esc(help)}"`;
-  const attrs = `name="${name}" data-focus-key="${form}:${name}"${max ? ` maxlength="${max}"` : ""}${required ? " required" : ""}${placeholder ? ` placeholder="${esc(placeholder)}"` : ""}`;
+  const attrs = `name="${name}" data-focus-key="${form}:${name}"${rerender ? ' data-rerender="true"' : ""}${max ? ` maxlength="${max}"` : ""}${required ? " required" : ""}${placeholder ? ` placeholder="${esc(placeholder)}"` : ""}`;
   if (type === "checkbox") {
     return `<label class="switch-label setting-row"${hint}><strong class="setting-copy">${esc(label)}</strong><input ${attrs} class="toggle-switch" type="checkbox" role="switch" aria-label="${esc(label)}" ${value ? "checked" : ""}></label>`;
   }
@@ -153,7 +182,7 @@ function customProviders(ctx) {
         ${button("delete-provider", t("remove"), { id: provider.id, kind: "danger", disabled: busy("config") || busy("scan") })}
       </div></section>`;
   }).join("");
-  return `<section class="card panel full" data-scroll-anchor="providers"><div class="panel-heading">
+  return `<section class="card panel" data-scroll-anchor="providers"><div class="panel-heading">
     <h2 tabindex="0" data-tip="${esc(t("customGatewaysHelp"))}">${icon("sliders", 17)}${esc(t("customGateways"))}</h2>
     ${button("add-provider", t("addProvider"), { symbol: "plus", disabled: busy("config") })}
     </div>
@@ -206,7 +235,7 @@ function guardrails(ctx) {
   const customRules = ui.forms.get("guardrails")?.customRules ?? cfg.customRules?.join("\n") ?? "";
   const count = customRules.split("\n").filter((rule) => rule.trim()).length;
   const selectedLocale = ui.forms.get("guardrails")?.locale ?? locale;
-  return `<section class="card panel full guardrails-card" data-scroll-anchor="guardrails"><h2 tabindex="0" data-tip="${esc(t("guardrailsHelp"))}">${icon("shield", 17)}${esc(t("guardrails"))}</h2>
+  return `<section class="card panel guardrails-card" data-scroll-anchor="guardrails"><h2 tabindex="0" data-tip="${esc(t("guardrailsHelp"))}">${icon("shield", 17)}${esc(t("guardrails"))}</h2>
     <form class="settings-form" data-form="guardrails">
       <div class="presets">${(snapshot.guardrailPresets ?? []).map((preset) => {
         const titleKey = `preset:${preset.id}:title`;
@@ -239,7 +268,7 @@ function updatesCard(ctx) {
     : hasUpdate
     ? `<span class="badge state-reviewing">${esc(t("updateAvailableBadge", upd.latestVersion))}</span>`
     : `<span class="badge ${upd.error ? "state-failed" : upd.latestVersion ? "success-badge" : ""}">${esc(t(upd.error ? "updateCheckError" : upd.latestVersion ? "upToDate" : "updateUnknown"))}</span>`;
-  return `<section class="card panel full update-card" data-scroll-anchor="updates">
+  return `<section class="card panel update-card" data-scroll-anchor="updates">
     <div class="panel-heading">
       <h2>${icon("spark", 17)}${esc(t("versionAndUpdates"))} ${badgeHtml}</h2>
       <div class="form-actions">
@@ -267,5 +296,357 @@ function updatesCard(ctx) {
       <div class="form-actions">${saveButton(ctx)}</div>
     </form>
     ${upd.error ? `<p class="probe-result negative" role="status">${esc(t(upd.error))}</p>` : ""}
+  </section>`;
+}
+
+/** 汇总所有可配置模型（策略可用清单、Magpie 勾选项、自定义网关及已有画像），按通道分组去重。 */
+function collectAvailableModels(snapshot, t) {
+  const byKey = new Map();
+  const add = (provider, model, efforts = []) => {
+    if (!provider || !model) return;
+    const key = `${provider}:${model}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!existing.efforts.length && efforts.length) existing.efforts = efforts;
+      return;
+    }
+    byKey.set(key, {
+      key,
+      provider,
+      model,
+      efforts: Array.isArray(efforts) ? efforts : [],
+      channel: channelLabel({ provider, model }, snapshot, t),
+    });
+  };
+  for (const entry of snapshot.modelPolicy?.eligibleModels ?? []) {
+    add(entry.provider, entry.model, entry.efforts);
+  }
+  for (const model of snapshot.config?.providers?.magpie?.selectedModels ?? []) {
+    add("magpie", model);
+  }
+  for (const prov of snapshot.config?.providers?.custom ?? []) {
+    if (prov.enabled === false) continue;
+    for (const model of prov.models ?? []) add(prov.id, model, prov.defaultEffort ? [prov.defaultEffort] : []);
+  }
+  for (const key of Object.keys(snapshot.config?.modelProfiles ?? {})) {
+    if (byKey.has(key)) continue;
+    const colon = key.indexOf(":");
+    const provider = colon > 0 ? key.slice(0, colon) : "";
+    const model = colon > 0 ? key.slice(colon + 1) : key;
+    add(provider || "codex-plus", model);
+  }
+  const groups = new Map();
+  for (const item of byKey.values()) {
+    const list = groups.get(item.channel) ?? [];
+    list.push(item);
+    groups.set(item.channel, list);
+  }
+  return { list: [...byKey.values()], byKey, groups };
+}
+
+/** 获取提示词的本地化展示名。 */
+function presetName(preset, locale) {
+  return locale === "en" ? preset.nameEn : preset.nameZh;
+}
+
+/** 编码任务分工提示词下拉项。 */
+function encodePromptChoice(entry) {
+  if (!entry || entry.promptMode === "inherit") return "inherit";
+  if (entry.promptMode === "system") return `system:${entry.promptId || "system_default"}`;
+  if (entry.promptMode === "custom") return entry.promptId ? `custom:${entry.promptId}` : "custom:__inline__";
+  return "inherit";
+}
+
+/** 生成任务分工提示词标签文字（用于已配置模型列表摘要）。 */
+function summarizePromptBinding(entry, snapshot, t, locale) {
+  if (!entry || entry.promptMode === "inherit") return "";
+  if (entry.promptMode === "system") {
+    const preset = (snapshot.promptPresets ?? []).find((item) => item.id === entry.promptId);
+    return preset ? presetName(preset, locale) : t("promptNativeShort");
+  }
+  if (entry.promptMode === "custom") {
+    const custom = (snapshot.config?.prompts?.customPrompts ?? []).find((item) => item.id === entry.promptId);
+    return custom ? custom.name : t("promptModeCustomShort");
+  }
+  return "";
+}
+
+/** Codex CLI 全局默认提示词与自定义提示词库卡片。 */
+function codexPromptsCard(ctx) {
+  const { t, ui, snapshot, locale, busy } = ctx;
+  const cfg = snapshot.config.prompts ?? {};
+  const presets = snapshot.promptPresets ?? [];
+  const customPrompts = cfg.customPrompts ?? [];
+  const draft = ui.forms.get("codex-prompts") ?? {};
+  const defaultMode = draft.defaultMode ?? (cfg.defaultMode === "custom" ? "custom" : "system");
+  const defaultPresetId = draft.defaultPresetId ?? cfg.defaultPresetId ?? "system_default";
+  const defaultCustomPromptId = draft.defaultCustomPromptId ?? cfg.defaultCustomPromptId ?? "";
+  const selectedPreset = presets.find((item) => item.id === defaultPresetId) ?? presets[0];
+  const presetDescKey = locale === "en" ? "descriptionEn" : "descriptionZh";
+
+  const presetOptions = presets.map((item) => [item.id, presetName(item, locale)]);
+  const customOptions = [
+    ["", t("promptInlineOption")],
+    ...customPrompts.map((item) => [item.id, item.name]),
+  ];
+  const previewContent = selectedPreset?.content
+    ? esc(selectedPreset.content)
+    : esc(t("promptNativeNote"));
+
+  const editingItem = ui.promptEditor
+    ? customPrompts.find((item) => item.id === ui.promptEditor)
+    : null;
+  const editorHtml = ui.promptEditor == null ? "" : `<form class="prompt-editor settings-form" data-form="prompt-editor">
+    <h3>${esc(t(editingItem ? "editPrompt" : "addPrompt"))}</h3>
+    ${field(ctx, "prompt-editor", "name", t("promptName"), editingItem?.name, { max: 100, required: true })}
+    ${field(ctx, "prompt-editor", "description", t("promptDesc"), editingItem?.description, { max: 300 })}
+    ${field(ctx, "prompt-editor", "content", t("promptContent"), editingItem?.content, { rows: 4, max: 12000, required: true, placeholder: t("promptInlinePlaceholder") })}
+    <div class="form-actions">
+      ${button("close-prompt", t("cancel"), { disabled: busy("config") })}
+      ${saveButton(ctx)}
+    </div>
+  </form>`;
+
+  const libraryRows = customPrompts.map((item) => {
+    const snippet = item.description || item.content.replace(/\s+/g, " ").slice(0, 72);
+    return `<div class="prompt-item">
+      <div class="prompt-item-meta">
+        <strong>${esc(item.name)}</strong>
+        <small>${esc(snippet)}</small>
+      </div>
+      <div class="form-actions">
+        ${button("edit-prompt", t("edit"), { id: item.id, disabled: busy("config") })}
+        ${button("delete-prompt", t("remove"), { id: item.id, kind: "danger", disabled: busy("config") })}
+      </div>
+    </div>`;
+  }).join("");
+
+  return `<section class="card panel prompts-card" data-scroll-anchor="prompts">
+    <div class="panel-heading">
+      <h2 tabindex="0" data-tip="${esc(t("codexPromptsHelp"))}">${icon("chat", 17)}${esc(t("codexPromptsTitle"))}</h2>
+      ${button("add-prompt", t("addPrompt"), { symbol: "plus", disabled: busy("config") })}
+    </div>
+    <form class="settings-form" data-form="codex-prompts">
+      <div class="presets two-col">
+        <label class="preset">
+          <input type="radio" name="defaultMode" data-rerender="true" data-focus-key="codex-prompts:mode-system" value="system" ${defaultMode === "system" ? "checked" : ""}>
+          <strong>${esc(t("promptModeSystem"))}</strong>
+        </label>
+        <label class="preset">
+          <input type="radio" name="defaultMode" data-rerender="true" data-focus-key="codex-prompts:mode-custom" value="custom" ${defaultMode === "custom" ? "checked" : ""}>
+          <strong>${esc(t("promptModeCustom"))}</strong>
+        </label>
+      </div>
+      ${defaultMode === "system"
+        ? `${field(ctx, "codex-prompts", "defaultPresetId", t("promptPresetSelect"), defaultPresetId, { choices: presetOptions, rerender: true })}
+           ${selectedPreset ? `<small class="muted">${esc(selectedPreset[presetDescKey] || "")}</small>` : ""}
+           ${disclosure("prompts:preview", `<span>${esc(t("promptPreviewToggle"))}</span>`, `<pre class="prompt-preview">${previewContent}</pre>`, "custom-rules-fold")}`
+        : `${field(ctx, "codex-prompts", "defaultCustomPromptId", t("promptCustomSelect"), defaultCustomPromptId, { choices: customOptions, rerender: true })}
+           ${!defaultCustomPromptId ? field(ctx, "codex-prompts", "defaultCustomText", t("promptInlineLabel"), cfg.defaultCustomText, { rows: 3, max: 12000, placeholder: t("promptInlinePlaceholder") }) : ""}`}
+      <div class="form-actions">${saveButton(ctx)}</div>
+    </form>
+    <div class="prompt-library">
+      <div class="sub-section-head"><h3>${esc(t("promptLibrary"))}</h3><span class="count">${customPrompts.length}</span></div>
+      ${editorHtml}
+      ${libraryRows || (ui.promptEditor == null ? `<p class="muted">${esc(t("promptEmptyLibrary"))}</p>` : "")}
+    </div>
+  </section>`;
+}
+
+/** 模型能力标签与专属提示词画像卡片。 */
+function modelProfilesCard(ctx) {
+  const { t, ui, snapshot, locale, busy } = ctx;
+  const presets = snapshot.promptPresets ?? [];
+  const customPrompts = snapshot.config?.prompts?.customPrompts ?? [];
+  const capabilities = snapshot.modelCapabilities?.length ? snapshot.modelCapabilities : FALLBACK_CAPABILITIES;
+  const profiles = snapshot.config?.modelProfiles ?? {};
+  const { byKey, groups } = collectAvailableModels(snapshot, t);
+  const capKey = locale === "en" ? "nameEn" : "nameZh";
+  const capLabel = (id) => capabilities.find((item) => item.id === id)?.[capKey] ?? id;
+
+  const pickerGroups = [...groups.entries()].map(([label, items]) =>
+    `<optgroup label="${esc(label)}">${items.map((item) =>
+      `<option value="${esc(item.key)}" ${item.key === ui.modelProfileKey ? "selected" : ""}>${esc(item.model)}</option>`).join("")}</optgroup>`
+  ).join("");
+
+  let editorHtml = "";
+  if (ui.modelProfileKey) {
+    const activeKey = ui.modelProfileKey;
+    const entry = profiles[activeKey] ?? {};
+    const draft = ui.forms.get("model-profile") ?? {};
+    const activeCaps = ui.modelProfileCaps ?? new Set(entry.capabilities ?? []);
+    const promptMode = draft.promptMode ?? entry.promptMode ?? "inherit";
+    const rawPromptId = draft.promptId ?? entry.promptId ?? "";
+    const promptId = promptMode === "system"
+      ? (presets.some((item) => item.id === rawPromptId) ? rawPromptId : "system_default")
+      : promptMode === "custom"
+        ? (customPrompts.some((item) => item.id === rawPromptId) ? rawPromptId : "")
+        : "";
+    const modelMeta = byKey.get(activeKey);
+
+    const promptModeChoices = [
+      ["inherit", t("promptModeInherit")],
+      ["system", t("promptModeSystemShort")],
+      ["custom", t("promptModeCustomShort")],
+    ];
+    const systemChoices = presets.map((item) => [item.id, presetName(item, locale)]);
+    const customChoices = [
+      ["", t("promptInlineOption")],
+      ...customPrompts.map((item) => [item.id, item.name]),
+    ];
+
+    editorHtml = `<form class="profile-editor settings-form" data-form="model-profile">
+      <div class="sub-section-head">
+        <strong>${esc(modelMeta?.model || activeKey)}</strong>
+        ${modelMeta ? `<small class="muted">${esc(modelMeta.channel)}</small>` : ""}
+      </div>
+      <div class="field"><span>${esc(t("modelCapabilitiesLabel"))}</span>
+        <div class="cap-pills">
+          ${capabilities.map((cap) => {
+            const pressed = activeCaps.has(cap.id);
+            return `<button type="button" class="button pill cap-pill" data-action="toggle-model-cap" data-id="${esc(cap.id)}" aria-pressed="${pressed}">${esc(cap[capKey])}</button>`;
+          }).join("")}
+        </div>
+      </div>
+      ${field(ctx, "model-profile", "notes", t("modelNotesLabel"), entry.notes, { max: 300, placeholder: t("modelNotesPlaceholder") })}
+      ${field(ctx, "model-profile", "promptMode", t("modelPromptLabel"), promptMode, { choices: promptModeChoices, rerender: true })}
+      ${promptMode === "system"
+        ? field(ctx, "model-profile", "promptId", t("promptPresetSelect"), promptId, { choices: systemChoices })
+        : promptMode === "custom"
+          ? `${field(ctx, "model-profile", "promptId", t("promptCustomSelect"), promptId, { choices: customChoices, rerender: true })}
+             ${!promptId ? field(ctx, "model-profile", "customPrompt", t("promptInlineLabel"), entry.customPrompt, { rows: 3, max: 12000, placeholder: t("promptInlinePlaceholder") }) : ""}`
+          : ""}
+      <div class="form-actions">
+        ${Object.hasOwn(profiles, activeKey) ? button("clear-model-profile", t("clearProfile"), { id: activeKey, kind: "danger", disabled: busy("config") }) : ""}
+        ${button("close-model-profile", t("cancel"), { disabled: busy("config") })}
+        ${saveButton(ctx)}
+      </div>
+    </form>`;
+  }
+
+  const configuredEntries = Object.entries(profiles);
+  const configuredHtml = configuredEntries.map(([key, profile]) => {
+    const meta = byKey.get(key);
+    const colon = key.indexOf(":");
+    const displayModel = meta?.model || (colon > 0 ? key.slice(colon + 1) : key);
+    const displayChannel = meta?.channel || (colon > 0 ? key.slice(0, colon) : "");
+    const promptTag = summarizePromptBinding(profile, snapshot, t, locale);
+    const capBadges = (profile.capabilities ?? []).map((id) => `<span class="badge">${esc(capLabel(id))}</span>`).join("");
+    return `<div class="profile-item">
+      <div class="profile-item-meta">
+        <strong>${esc(displayModel)}</strong>
+        ${displayChannel ? `<small>${esc(displayChannel)}${profile.notes ? ` · ${esc(profile.notes)}` : ""}</small>` : profile.notes ? `<small>${esc(profile.notes)}</small>` : ""}
+        <div class="cap-badges">${capBadges}${promptTag ? `<span class="badge state-running">${esc(promptTag)}</span>` : ""}</div>
+      </div>
+      <div class="form-actions">
+        ${button("edit-model-profile", t("edit"), { id: key, disabled: busy("config") })}
+      </div>
+    </div>`;
+  }).join("");
+
+  return `<section class="card panel model-profiles-card" data-scroll-anchor="model-profiles">
+    <h2 tabindex="0" data-tip="${esc(t("modelProfilesHelp"))}">${icon("spark", 17)}${esc(t("modelProfilesTitle"))}</h2>
+    <label class="field">
+      <span>${esc(t("selectModelToConfig"))}</span>
+      <select data-model-profile-pick data-focus-key="model-profiles:pick" aria-label="${esc(t("selectModelToConfig"))}">
+        <option value="">${esc(t("selectModelToConfig"))}</option>
+        ${pickerGroups}
+      </select>
+    </label>
+    ${editorHtml}
+    <div class="profile-list">
+      <div class="sub-section-head"><h3>${esc(t("configuredModels", configuredEntries.length))}</h3></div>
+      ${configuredHtml || `<p class="muted">${esc(t("noConfiguredModels"))}</p>`}
+    </div>
+  </section>`;
+}
+
+/** 按任务分工配置执行模型与提示词卡片。 */
+function taskRoutesCard(ctx) {
+  const { t, ui, snapshot, locale, busy } = ctx;
+  const roles = snapshot.taskRoles?.length ? snapshot.taskRoles : FALLBACK_TASK_ROLES;
+  const routes = snapshot.config?.routing?.taskRoutes ?? {};
+  const previews = snapshot.taskRoutingPreview ?? [];
+  const profiles = snapshot.config?.modelProfiles ?? {};
+  const presets = snapshot.promptPresets ?? [];
+  const customPrompts = snapshot.config?.prompts?.customPrompts ?? [];
+  const { groups } = collectAvailableModels(snapshot, t);
+  const draft = ui.forms.get("task-routes") ?? {};
+  const key = locale === "en" ? "En" : "Zh";
+
+  const blocks = roles.map((role) => {
+    const roleId = role.id;
+    const entry = routes[roleId] ?? { target: "", promptMode: "inherit", promptId: "", customPrompt: "" };
+    const preview = previews.find((item) => item.taskKind === roleId);
+    const currentTarget = draft[`target_${roleId}`] ?? entry.target ?? "";
+    const currentPrompt = draft[`prompt_${roleId}`] ?? encodePromptChoice(entry);
+
+    const modelOptions = [
+      `<option value="" ${currentTarget === "" ? "selected" : ""}>${esc(t("taskRouteAuto"))}</option>`,
+      `<option value="capability" ${currentTarget === "capability" ? "selected" : ""}>${esc(t("taskRouteByCap"))}</option>`,
+    ];
+    const seenTargets = new Set(["", "capability"]);
+    for (const [label, items] of groups.entries()) {
+      const opts = [];
+      for (const item of items) {
+        const efforts = item.efforts?.length ? item.efforts : [""];
+        const hasCap = Boolean(profiles[item.key]?.capabilities?.includes(roleId) || profiles[item.model]?.capabilities?.includes(roleId));
+        for (const effort of efforts) {
+          const val = `${item.key}${effort ? ` ${effort}` : ""}`;
+          if (seenTargets.has(val)) continue;
+          seenTargets.add(val);
+          const text = `${hasCap ? "★ " : ""}${item.model}${effort ? ` × ${effort}` : ""}`;
+          opts.push(`<option value="${esc(val)}" ${currentTarget === val ? "selected" : ""}>${esc(text)}</option>`);
+        }
+      }
+      if (opts.length) modelOptions.push(`<optgroup label="${esc(label)}">${opts.join("")}</optgroup>`);
+    }
+    if (currentTarget && !seenTargets.has(currentTarget)) {
+      modelOptions.push(`<option value="${esc(currentTarget)}" selected>${esc(t("retainedOverride", currentTarget))}</option>`);
+    }
+
+    const promptOptions = [
+      `<option value="inherit" ${currentPrompt === "inherit" ? "selected" : ""}>${esc(t("promptModeInherit"))}</option>`,
+      `<optgroup label="${esc(t("promptModeSystem"))}">${presets.map((preset) => {
+        const val = `system:${preset.id}`;
+        return `<option value="${esc(val)}" ${currentPrompt === val ? "selected" : ""}>${esc(presetName(preset, locale))}</option>`;
+      }).join("")}</optgroup>`,
+      `<optgroup label="${esc(t("promptModeCustom"))}">${[
+        ...customPrompts.map((item) => {
+          const val = `custom:${item.id}`;
+          return `<option value="${esc(val)}" ${currentPrompt === val ? "selected" : ""}>${esc(item.name)}</option>`;
+        }),
+        `<option value="custom:__inline__" ${currentPrompt === "custom:__inline__" ? "selected" : ""}>${esc(t("promptInlineOption"))}</option>`,
+      ].join("")}</optgroup>`,
+    ];
+
+    const previewBadge = preview && !preview.unavailable
+      ? `<span class="task-route-preview">${esc([preview.model, preview.reasoningEffort].filter(Boolean).join(" × "))} · ${esc(preview.promptLabel || t("promptNativeShort"))}</span>`
+      : preview?.unavailable
+        ? `<span class="task-route-preview negative">${esc(t("unavailable"))}</span>`
+        : "";
+
+    return `<div class="task-route-block">
+      <div class="task-route-head"><strong>${esc(role[`name${key}`] || t(`taskRole_${roleId}`))}</strong>${previewBadge}</div>
+      <div class="form-grid">
+        <label class="field"><span>${esc(t("taskRouteModelLabel"))}</span>
+          <select name="target_${esc(roleId)}" data-focus-key="task-routes:target_${esc(roleId)}">${modelOptions.join("")}</select>
+        </label>
+        <label class="field"><span>${esc(t("taskRoutePromptLabel"))}</span>
+          <select name="prompt_${esc(roleId)}" data-rerender="true" data-focus-key="task-routes:prompt_${esc(roleId)}">${promptOptions.join("")}</select>
+        </label>
+      </div>
+      ${currentPrompt === "custom:__inline__"
+        ? field(ctx, "task-routes", `customPrompt_${roleId}`, t("promptInlineLabel"), entry.customPrompt, { rows: 2, max: 12000, placeholder: t("promptInlinePlaceholder") })
+        : ""}
+    </div>`;
+  }).join("");
+
+  return `<section class="card panel task-routes-card" data-scroll-anchor="task-routes">
+    <h2 tabindex="0" data-tip="${esc(t("taskRoutesHelp"))}">${icon("routing", 17)}${esc(t("taskRoutesTitle"))}</h2>
+    <form class="settings-form" data-form="task-routes">
+      ${blocks}
+      <div class="form-actions">${saveButton(ctx)}</div>
+    </form>
   </section>`;
 }

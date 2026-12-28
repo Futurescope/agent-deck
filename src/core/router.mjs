@@ -1,6 +1,7 @@
 import { buildFallbackPolicy } from "./model_policy.mjs";
 import { normalizeBalancedThresholds } from "./config_store.mjs";
 import { consumesCodexPlus, gatewayUrl } from "../providers/magpie_gateway.mjs";
+import { resolveCodexPrompt } from "../prompts/presets.mjs";
 
 const profileSlots = {
   "plus-high": "plusPrimary", "plus-clean": "plusEco", "plus-flagship": "plusFlagship", "magpie-fast": "freeFast",
@@ -91,8 +92,91 @@ function resolveProvider(config, policy, provider, model, candidate) {
   return { providerConfig, isFreeChannel: providerConfig.isFree === true };
 }
 
+/** 解析 "provider:model [effort]" 目标串，兼容含冒号的模型名。 */
+function parseTargetSpec(raw, eligible = []) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = /^(.*?)(?:\s+(none|minimal|low|medium|high|xhigh|max|ultra))?$/.exec(trimmed);
+  if (!match) return null;
+  const [, rawModel, effort = ""] = match;
+  const colon = rawModel.indexOf(":");
+  const knownProviders = new Set(["codex-plus", "magpie", ...eligible.map((item) => item.provider)]);
+  const separator = colon > 0 && knownProviders.has(rawModel.slice(0, colon)) ? colon : -1;
+  return {
+    provider: separator > 0 ? rawModel.slice(0, separator) : "",
+    model: (separator > 0 ? rawModel.slice(separator + 1) : rawModel).trim(),
+    reasoningEffort: effort,
+  };
+}
+
+/** 读取指定模型的能力画像，优先匹配 provider:model。 */
+function getModelProfile(config, provider, model) {
+  const profiles = config?.modelProfiles && typeof config.modelProfiles === "object" ? config.modelProfiles : {};
+  const key = provider && model ? `${provider}:${model}` : "";
+  if (key && Object.hasOwn(profiles, key)) return profiles[key];
+  if (model && Object.hasOwn(profiles, model)) return profiles[model];
+  return null;
+}
+
+/** 根据任务类型匹配已标注对应能力的可用模型。 */
+function matchModelByCapability(taskKind, { config, policy, mode, slots }) {
+  const eligible = [...(policy.eligibleModels ?? [])];
+  const seen = new Set(eligible.map((item) => `${item.provider}:${item.model}`));
+  for (const model of config.providers?.magpie?.selectedModels ?? []) {
+    if (!seen.has(`magpie:${model}`)) {
+      seen.add(`magpie:${model}`);
+      eligible.push({ provider: "magpie", model, efforts: [], isFreeChannel: !consumesCodexPlus(model) });
+    }
+  }
+  for (const custom of config.providers?.custom ?? []) {
+    if (custom.enabled === false) continue;
+    for (const model of custom.models ?? []) {
+      if (!seen.has(`${custom.id}:${model}`)) {
+        seen.add(`${custom.id}:${model}`);
+        eligible.push({
+          provider: custom.id,
+          model,
+          efforts: [custom.defaultEffort || "high"],
+          isFreeChannel: custom.isFree === true,
+        });
+      }
+    }
+  }
+
+  const slotEntries = Object.values(slots ?? {}).filter(Boolean);
+  const ranked = [];
+  for (const entry of eligible) {
+    const profile = getModelProfile(config, entry.provider, entry.model);
+    if (!profile?.capabilities?.includes(taskKind)) continue;
+    let resolved;
+    try {
+      resolved = resolveProvider(config, policy, entry.provider, entry.model, entry);
+    } catch {
+      continue;
+    }
+    if (mode === "free_only" && !resolved.isFreeChannel) continue;
+    const slotMatch = slotEntries.find((item) => item.provider === entry.provider && item.model === entry.model);
+    const preferFree = taskKind === "mechanical" && mode !== "burst" && resolved.isFreeChannel;
+    const score = Number.isFinite(slotMatch?.intelligence) ? slotMatch.intelligence : -1;
+    ranked.push({
+      provider: entry.provider,
+      model: entry.model,
+      reasoningEffort: slotMatch?.reasoningEffort || resolved.providerConfig.defaultEffort
+        || (resolved.efforts?.includes("high") ? "high" : resolved.efforts?.[0])
+        || (entry.provider === "codex-plus" ? "high" : ""),
+      isFreeChannel: resolved.isFreeChannel,
+      slotMatch,
+      priority: (preferFree ? 2 : 0) + (slotMatch ? 1 : 0),
+      score,
+    });
+  }
+  ranked.sort((a, b) => b.priority - a.priority || b.score - a.score);
+  return ranked[0] ?? null;
+}
+
 /**
- * 解析模式、覆盖和槽位，始终在返回前验证免费约束及当前供应商配置；now 供预览与派单共用时间基准。
+ * 解析模式、覆盖、任务分工路由和槽位，始终在返回前验证免费约束及当前供应商配置；now 供预览与派单共用时间基准。
  * @author BigBlueBaby & AgentDeck Contributors
  * @since 2026-12-08
  */
@@ -101,7 +185,8 @@ export function resolveRoutingDecision(params, { config, quota, policy = buildFa
   const requestedProfile = params.profile || "auto";
   const taskKind = params.taskKind || "implement";
   const slots = policy.slots ?? policy;
-  // 1. 计算自动槽位，显式 provider、profile 或 model 优先参与候选定位。
+  const eligible = policy.eligibleModels ?? [];
+  // 1. 计算自动槽位，显式 provider、profile 或 model 优先于任务分工路由。
   let hasFreeSlot = false;
   if (slots.freeFast) {
     try {
@@ -114,18 +199,62 @@ export function resolveRoutingDecision(params, { config, quota, policy = buildFa
   const requestedProvider = normalizeProvider(params.provider) ||
     (requestedProfile !== "auto" && !Object.hasOwn(profileSlots, requestedProfile) ? normalizeProvider(requestedProfile) : "");
   const explicitModel = params.model && params.model !== "auto" ? params.model : "";
+  const explicit = requestedProfile !== "auto" || requestedProvider || explicitModel || (params.reasoningEffort && params.reasoningEffort !== "auto");
+
+  let routeProvider = "";
+  let routeModel = "";
+  let routeEffort = "";
+  let routeNote = "";
+  let routeFallbackNote = "";
+  const taskRoute = !explicit ? config.routing?.taskRoutes?.[taskKind] : null;
+  if (taskRoute?.target === "capability") {
+    const matched = matchModelByCapability(taskKind, { config, policy, mode, slots });
+    if (matched) {
+      routeProvider = matched.provider;
+      routeModel = matched.model;
+      routeEffort = matched.reasoningEffort;
+      routeNote = `任务能力匹配 · taskRole_${taskKind}`;
+    } else {
+      routeFallbackNote = "未配置匹配能力模型";
+    }
+  } else if (taskRoute?.target) {
+    const parsed = parseTargetSpec(taskRoute.target, eligible);
+    if (parsed?.model) {
+      const identity = eligible.find((item) => item.model === parsed.model && (!parsed.provider || item.provider === parsed.provider));
+      const magpieSelected = config.providers?.magpie?.selectedModels ?? [];
+      const customMatch = config.providers?.custom?.find((item) => item.enabled !== false && item.models?.includes(parsed.model));
+      const targetProvider = parsed.provider || identity?.provider
+        || (magpieSelected.includes(parsed.model) ? "magpie" : customMatch?.id || "codex-plus");
+      let validTarget = null;
+      try {
+        validTarget = resolveProvider(config, policy, targetProvider, parsed.model, identity);
+      } catch {
+        routeFallbackNote = "分工模型不可用，已回退自动选型";
+      }
+      if (validTarget) {
+        if (mode === "free_only" && !validTarget.isFreeChannel) {
+          throw new Error("仅免费模式禁止使用可能消耗付费额度的模型");
+        }
+        routeProvider = targetProvider;
+        routeModel = parsed.model;
+        routeEffort = parsed.reasoningEffort;
+        routeNote = `任务分工路由 · taskRole_${taskKind}`;
+      }
+    }
+  }
+
   const custom = config.providers?.custom?.find((item) => item.id === requestedProvider && item.enabled !== false);
-  const identityMatch = explicitModel ? policy.eligibleModels?.find((item) => item.model === explicitModel &&
+  const identityMatch = explicitModel ? eligible.find((item) => item.model === explicitModel &&
     (!requestedProvider || item.provider === requestedProvider)) : null;
   const magpieSelected = config.providers?.magpie?.selectedModels ?? [];
   const inferred = requestedProvider || identityMatch?.provider ||
-    (explicitModel && magpieSelected.includes(explicitModel) ? "magpie" : "");
+    (explicitModel && magpieSelected.includes(explicitModel) ? "magpie" : "") || routeProvider;
   let candidate = slots[slotName];
   if (inferred && candidate?.provider !== inferred) {
     candidate = Object.values(slots).find((entry) => entry?.provider === inferred) ?? null;
   }
   const provider = inferred || candidate?.provider || (explicitModel && mode !== "free_only" ? "codex-plus" : "");
-  const model = explicitModel || candidate?.model || custom?.models?.[0] ||
+  const model = explicitModel || routeModel || candidate?.model || custom?.models?.[0] ||
     (provider === "magpie" ? magpieSelected[0] : "");
   if (!provider || !model) {
     throw new Error(slotName === "freeFast" ? "找不到已选且确认免费的模型，请先配置免费通道" : "找不到可用的路由模型");
@@ -134,8 +263,8 @@ export function resolveRoutingDecision(params, { config, quota, policy = buildFa
   const { providerConfig, isFreeChannel, efforts } = resolveProvider(config, policy, provider, model, candidate);
   if (mode === "free_only" && !isFreeChannel) throw new Error("仅免费模式禁止使用可能消耗付费额度的模型");
   const explicitEffort = params.reasoningEffort === "auto" ? null : params.reasoningEffort;
-  const defaultEffort = (candidate?.model === model ? candidate.reasoningEffort : null) ??
-    providerConfig.defaultEffort ?? (efforts?.includes("high") ? "high" : efforts?.[0]) ??
+  const defaultEffort = routeEffort || (candidate?.model === model ? candidate.reasoningEffort : null) ||
+    providerConfig.defaultEffort || (efforts?.includes("high") ? "high" : efforts?.[0]) ||
     (provider === "codex-plus" ? "high" : "");
   let reasoningEffort = explicitEffort ?? defaultEffort;
   if (reasoningEffort && !knownEfforts.has(reasoningEffort)) throw new Error("推理档位不受支持");
@@ -143,17 +272,54 @@ export function resolveRoutingDecision(params, { config, quota, policy = buildFa
     if (explicitEffort) throw new Error("所选模型不支持指定推理档位");
     reasoningEffort = efforts.includes("high") ? "high" : efforts[0];
   }
-  // 3. 只向执行器交付 providerConfig，外部状态使用其余公开字段。
-  const explicit = requestedProfile !== "auto" || requestedProvider || explicitModel || explicitEffort;
+  // 3. 解析本次执行生效的 Codex CLI 提示词（显式 > 任务分工 > 模型专属 > 全局默认）。
+  const prompt = resolveCodexPrompt({
+    config,
+    provider,
+    model,
+    taskKind,
+    explicitPromptMode: params.promptMode,
+    explicitPromptId: params.promptId,
+    explicitCustomPrompt: params.customPrompt,
+  });
+  // 4. 只向执行器交付 providerConfig 和 promptContent，外部状态使用其余公开字段。
   const defaultProfile = provider === "codex-plus" ? "plus-high" : provider === "magpie" ? "magpie-fast" : provider;
+  const autoRationale = routeNote || `${why}${routeFallbackNote ? ` · ${routeFallbackNote}` : ""}${candidate?.reason === "用户锁定" ? " · 用户锁定" : ""} · ${slotName}`;
   return {
     adapter: "codex", provider, providerConfig,
     profile: requestedProfile !== "auto" ? requestedProfile : candidate?.profile || defaultProfile,
-    slot: slotName, model, reasoningEffort, taskKind, isFreeChannel,
+    slot: routeNote ? null : slotName, model, reasoningEffort, taskKind, isFreeChannel,
+    promptMode: prompt.mode, promptId: prompt.promptId, promptLabel: prompt.label,
+    promptSource: prompt.source, promptContent: prompt.content,
     channelKind: provider === "codex-plus" ? "codex-official" : provider === "magpie"
       ? isFreeChannel ? "magpie-free" : "magpie-paid" : isFreeChannel ? "custom-free" : "custom-api",
-    routingReason: explicit ? "使用显式路由参数" : `${why}${candidate?.reason === "用户锁定" ? " · 用户锁定" : ""} · ${slotName}`,
+    routingReason: explicit ? "使用显式路由参数" : autoRationale,
   };
+}
+
+/**
+ * 复用实际派单入口生成四类任务分工预览（模型 + 生效提示词），不泄露凭据或提示词正文。
+ */
+export function previewTaskRoutingMatrix({ config, quota, policy = buildFallbackPolicy(), now = Date.now() }) {
+  return ["implement", "review", "debug", "mechanical"].map((taskKind) => {
+    const tier = taskKind === "mechanical" ? "L1" : "L2";
+    try {
+      const decision = resolveRoutingDecision({ tier, taskKind }, { config, quota, policy, now });
+      const {
+        slot, model, reasoningEffort, provider, channelKind,
+        promptMode, promptId, promptLabel, promptSource, routingReason: reason,
+      } = decision;
+      return {
+        taskKind, slot, model, reasoningEffort, provider, channelKind,
+        promptMode, promptId, promptLabel, promptSource, reason,
+      };
+    } catch (error) {
+      return {
+        taskKind, slot: null, model: null, reasoningEffort: null, provider: null, channelKind: null,
+        promptMode: "", promptId: "", promptLabel: "", promptSource: "", reason: error.message, unavailable: true,
+      };
+    }
+  });
 }
 
 /**

@@ -16,7 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 
 const PUBLIC_TASK_COLUMNS = `
   id, title, repo_path, branch_name, tier, adapter, provider, profile, model, reasoning_effort,
-  task_kind, routing_reason, sandbox, status, current_round, max_rounds, pid, codex_thread_id,
+  task_kind, routing_reason, prompt_source, prompt_label, sandbox, status, current_round, max_rounds, pid, codex_thread_id,
   allowed_paths_json, acceptance_criteria, last_summary, last_error,
   created_at, updated_at, finished_at
 `;
@@ -66,6 +66,8 @@ function mapTaskRow(row) {
     reasoningEffort: row.reasoning_effort || "",
     taskKind: row.task_kind || "implement",
     routingReason: row.routing_reason || "",
+    promptSource: row.prompt_source || "",
+    promptLabel: row.prompt_label || "",
     sandbox: row.sandbox || "workspace-write",
     status: row.status,
     currentRound: row.current_round,
@@ -113,6 +115,8 @@ export class DeckDb {
         reasoning_effort TEXT DEFAULT '',
         task_kind TEXT DEFAULT 'implement',
         routing_reason TEXT DEFAULT '',
+        prompt_source TEXT DEFAULT '',
+        prompt_label TEXT DEFAULT '',
         sandbox TEXT DEFAULT 'workspace-write',
         status TEXT NOT NULL DEFAULT 'queued',
         current_round INTEGER NOT NULL DEFAULT 1,
@@ -209,6 +213,8 @@ export class DeckDb {
       ["reasoning_effort", "TEXT DEFAULT ''"],
       ["task_kind", "TEXT DEFAULT 'implement'"],
       ["routing_reason", "TEXT DEFAULT ''"],
+      ["prompt_source", "TEXT DEFAULT ''"],
+      ["prompt_label", "TEXT DEFAULT ''"],
     ];
     for (const [col, def] of taskMigrations) {
       if (!taskCols.includes(col)) {
@@ -287,9 +293,9 @@ export class DeckDb {
     this.db.prepare(`
       INSERT INTO tasks (
         id, title, repo_path, branch_name, tier, adapter, provider, profile, model, reasoning_effort,
-        task_kind, routing_reason, sandbox, status, current_round, max_rounds, allowed_paths_json,
+        task_kind, routing_reason, prompt_source, prompt_label, sandbox, status, current_round, max_rounds, allowed_paths_json,
         acceptance_criteria, baseline_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       input.title,
@@ -303,6 +309,8 @@ export class DeckDb {
       input.reasoningEffort || "",
       input.taskKind || "implement",
       input.routingReason || "",
+      input.promptSource || "",
+      input.promptLabel || "",
       input.sandbox || "workspace-write",
       input.status || "queued",
       Number(input.maxRounds || 2),
@@ -329,6 +337,8 @@ export class DeckDb {
       reasoningEffort: "reasoning_effort",
       taskKind: "task_kind",
       routingReason: "routing_reason",
+      promptSource: "prompt_source",
+      promptLabel: "prompt_label",
       lastSummary: "last_summary",
       lastError: "last_error",
       finishedAt: "finished_at",

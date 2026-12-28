@@ -34,8 +34,9 @@
 .global-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); }
 .global-grid > .full { grid-column: 1 / -1; }
 .global-scroll { padding-top: 4px; }
-.setup-grid { align-items: start; }
-.global-grid > .panel { max-width: 100%; }
+.setup-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); align-items: start; }
+.setup-col { display: grid; gap: var(--gap); align-content: start; min-width: 0; }
+.global-grid > .panel, .setup-col > .panel { max-width: 100%; }
 .guardrails-card .form-actions { padding-top: 3px; }
 .update-card-toggle .setting-row { border-bottom: 0; padding-block: 3px; }
 .note-form { flex: none; }
@@ -46,13 +47,17 @@
   .inspector-wide { display: block; position: sticky; top: 0; }
 }
 
+@media (max-width: 1120px) {
+  .setup-columns .presets:not(.two-col) { grid-template-columns: minmax(0, 1fr); }
+}
+
 @media (max-width: 859.98px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
   .masthead { min-height: 42px; padding: 0 14px; }
   .view-header { padding: 12px 14px 10px; }
   .task-header .task-picker { flex: 1 0 100%; }
   .view-scroll { padding-inline: 14px; }
-  .global-grid { grid-template-columns: minmax(0, 1fr); }
+  .global-grid, .setup-columns { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 500px) {

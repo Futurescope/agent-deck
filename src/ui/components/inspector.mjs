@@ -35,6 +35,7 @@ export function inspector(ctx, compact = false) {
     ${facts([
       [t("repository"), show(task.repoPath)], [t("branch"), show(task.branchName)], [t("modelEffort"), show(model)],
       [t("provider"), show(channelLabel(task, snapshot, t))], [t("netChanges"), lineCounts(fmt.number(added), fmt.number(removed))],
+      ...(task.promptLabel ? [[t("codexPrompt"), show(task.promptLabel)]] : []),
       [t("routingReason"), show(rationale)],
     ])}
     <div class="inspector-metrics"><h3>${esc(t("telemetry"))}</h3>

@@ -9,6 +9,7 @@ import { startChatBridge } from "./chat_bridge.mjs";
 import { detectCodexRuntime } from "../providers/codex_plus.mjs";
 import { gatewayUrl } from "../providers/magpie_gateway.mjs";
 import { buildGuardrailInstructions } from "../guardrails/presets.mjs";
+import { resolveCodexPrompt } from "../prompts/presets.mjs";
 import { createId, nowIso } from "../core/db.mjs";
 import { captureBaseline, collectChangesAfterRun } from "../core/git_snapshot.mjs";
 import { resolveRoutingDecision, normalizeProvider } from "../core/router.mjs";
@@ -286,9 +287,18 @@ export class CodexAdapter extends BaseAdapter {
     if (callbacks.signal?.aborted) return { code: null, signal: "cancelled", turnFailed: false };
     const provider = callbacks.providerConfig ?? {};
     const prompt = this.buildPrompt(task, brief, isResume, config.guardrails);
+    const developerPrompt = typeof callbacks.promptContent === "string"
+      ? callbacks.promptContent.trim()
+      : resolveCodexPrompt({
+          config,
+          provider: task.provider,
+          model: task.model,
+          taskKind: task.taskKind,
+        }).content;
     const args = ["exec", "--json", "--skip-git-repo-check", `--model=${task.model}`,
       "-c", `sandbox_mode=${tomlString(task.sandbox)}`, "-c", 'approval_policy="never"'];
     if (task.reasoningEffort) args.push("-c", `model_reasoning_effort=${tomlString(task.reasoningEffort)}`);
+    if (developerPrompt) args.push("-c", `developer_instructions=${tomlString(developerPrompt)}`);
     const env = { ...process.env, CODEX_HOME: runtime.codexHome };
     let bridge;
     let catalog;
@@ -515,7 +525,7 @@ export class DeckRunner {
         meta: params.antigravityTaskId ? { antigravityTaskId: clean(params.antigravityTaskId) } : {} });
       return this.db.getTask(created.id);
     });
-    this.start(task, clean(params.brief), false, config, routing.providerConfig, quota);
+    this.start(task, clean(params.brief), false, config, routing.providerConfig, quota, routing.promptContent);
     return task;
   }
 
@@ -555,7 +565,7 @@ export class DeckRunner {
       this.db.addMessage({ taskId, round, sender: forceHumanOverride ? "human" : "orchestrator", kind: "feedback", content });
       return { task, routing };
     });
-    if (result.routing) this.start(result.task, content, true, config, result.routing.providerConfig, quota);
+    if (result.routing) this.start(result.task, content, true, config, result.routing.providerConfig, quota, result.routing.promptContent);
     return result.task;
   }
 
@@ -576,11 +586,11 @@ export class DeckRunner {
   }
 
   /** 注册可取消的本轮运行，异步故障写入工单状态而不污染 stdio 协议。 */
-  start(task, brief, isResume, config, providerConfig, quota) {
+  start(task, brief, isResume, config, providerConfig, quota, promptContent) {
     const controller = new AbortController();
     const run = { controller };
     this.running.set(task.id, run);
-    run.done = this.execute(task, brief, isResume, config, providerConfig, quota, controller.signal)
+    run.done = this.execute(task, brief, isResume, config, providerConfig, quota, controller.signal, promptContent)
       .catch((error) => {
         const reason = redactProviderSecrets(error.message || "执行器异常", providerSecrets(config)).slice(0, 400);
         this.db.updateTask(task.id, { status: "failed", pid: null, lastError: reason, finishedAt: nowIso() });
@@ -590,7 +600,7 @@ export class DeckRunner {
   }
 
   /** 保存一轮的变更、用量与结论。磁盘收集失败时明确标记失败，保留回滚基线。 */
-  async execute(task, brief, isResume, config, providerConfig, quota, signal) {
+  async execute(task, brief, isResume, config, providerConfig, quota, signal, promptContent) {
     const { id, currentRound: round } = task;
     const started = Date.now();
     const secrets = providerSecrets(config);
@@ -660,7 +670,7 @@ export class DeckRunner {
     };
     try {
       outcome = await this.adapter.run(task, brief, isResume, {
-        config, providerConfig, signal,
+        config, providerConfig, promptContent, signal,
         onSpawn: (pid) => this.db.updateTask(id, { pid }),
         onEvent: (event) => {
           if (event.threadId) {
