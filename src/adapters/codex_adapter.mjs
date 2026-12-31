@@ -200,6 +200,18 @@ function stopWorker(child) {
   }
 }
 
+/** 清洗单行摘要片段：清除已知凭据、Bearer、sk- 及 URL 内嵌凭据，压缩空白并截断。 */
+function cleanSnippet(value, secrets = [], maxLen = 140) {
+  if (typeof value !== "string" && typeof value !== "number") return "";
+  const sanitized = redactProviderSecrets(value, secrets)
+    .replace(/(\bhttps?:\/\/)[^\s/?#<>"\\]+@/gi, "$1")
+    .replace(/(\bBearer\s+["']?)[a-z\d._~+/%=•-]+/gi, "$1••••")
+    .replace(/\bsk-[a-z\d._~+/%=•-]+/gi, "••••")
+    .replace(/\s+/g, " ").trim();
+  if (!sanitized) return "";
+  return sanitized.length > maxLen ? `${sanitized.slice(0, maxLen).trimEnd()}…` : sanitized;
+}
+
 export class CodexAdapter extends BaseAdapter {
   constructor() {
     super("codex", "Codex CLI");
@@ -250,27 +262,83 @@ export class CodexAdapter extends BaseAdapter {
     const item = evt.item;
     const completed = evt.type === "item.completed";
     switch (item?.type) {
-      case "command_execution":
+      case "command_execution": {
         if (evt.type === "item.updated") return null;
-        return { type: item.type, toolCall: completed, summary: completed
-          ? `命令结束${Number.isInteger(item.exit_code) ? `（退出码 ${item.exit_code}）` : ""}` : "执行工作区命令" };
-      case "file_change":
+        const cmd = cleanSnippet(item.command, secrets, 110);
+        if (!completed) return { type: item.type, toolCall: false, summary: cmd ? `执行命令：\`${cmd}\`` : "执行工作区命令" };
+        const hasCode = Number.isInteger(item.exit_code);
+        const out = cleanSnippet(item.aggregated_output || item.output || item.stderr, secrets, 160);
+        if (!cmd) {
+          return {
+            type: item.type, toolCall: true,
+            summary: `命令结束${hasCode ? `（退出码 ${item.exit_code}）` : ""}${out ? `\n输出：${out}` : ""}`,
+          };
+        }
+        const statusTag = hasCode ? (item.exit_code === 0 ? "[成功]" : `[失败 · 退出码 ${item.exit_code}]`) : "[结束]";
+        return {
+          type: item.type, toolCall: true,
+          summary: `${statusTag} \`${cmd}\`${out ? `\n输出：${out}` : ""}`,
+        };
+      }
+      case "file_change": {
         if (!completed) return null;
-        return { type: item.type, toolCall: true, files: (item.changes ?? []).map((change) => change.path),
-          summary: `记录 ${item.changes?.length ?? 0} 项文件变更` };
+        const files = (item.changes ?? []).map((change) => change.path).filter(Boolean);
+        const shown = files.slice(0, 3).map((file) => `\`${cleanSnippet(file, secrets, 70)}\``).join("、");
+        const suffix = files.length > 3 ? ` 等 ${files.length} 项` : "";
+        return {
+          type: item.type, toolCall: true, files,
+          summary: files.length ? `修改 ${files.length} 个文件：${shown}${suffix}` : `记录 ${item.changes?.length ?? 0} 项文件变更`,
+        };
+      }
       case "agent_message":
         return completed && typeof item.text === "string" ? { type: item.type, text: item.text, summary: "Codex 发来消息" } : null;
       case "collab_tool_call":
       case "custom_tool_call":
       case "mcp_tool_call":
-      case "web_search":
+      case "web_search": {
         if (evt.type === "item.updated") return null;
         if (item.type === "mcp_tool_call" && completed && approvalBlocked(item)) {
           return { type: "warning", toolCall: true, summary: approvalSummary };
         }
-        return { type: item.type, toolCall: completed, summary: `${item.type === "collab_tool_call" ? "协作工具" : "工具调用"}${completed ? "结束" : "开始"}` };
-      case "reasoning":
-        return completed ? { type: item.type, summary: "完成一段分析" } : null;
+        if (item.type === "web_search" && item.query) {
+          const query = cleanSnippet(item.query, secrets, 100);
+          return { type: item.type, toolCall: completed, summary: completed ? `[成功] 检索：${query}` : `检索：${query}` };
+        }
+        const toolName = cleanSnippet([item.server, item.tool || item.name].filter(Boolean).join("/"), secrets, 80);
+        if (!toolName) {
+          if (item.type === "mcp_tool_call" && !item.error && !item.status) {
+            return { type: item.type, toolCall: completed, summary: `工具调用${completed ? "结束" : "开始"}` };
+          }
+          const failedBare = completed && Boolean(item.error || item.status === "failed" || item.status === "error");
+          const errBare = failedBare ? cleanSnippet(item.error?.message || (typeof item.error === "string" ? item.error : ""), secrets, 140) : "";
+          const base = `${item.type === "collab_tool_call" ? "协作工具" : "工具调用"}${completed ? "结束" : "开始"}`;
+          return {
+            type: item.type, toolCall: completed,
+            summary: failedBare ? `[失败] ${base}${errBare ? `\n输出：${errBare}` : ""}` : base,
+          };
+        }
+        const pathHint = cleanSnippet(item.arguments?.path || item.arguments?.file_path || item.input?.path || item.input?.file_path, secrets, 80);
+        const target = pathHint ? ` (${pathHint})` : "";
+        if (!completed) {
+          return { type: item.type, toolCall: false, summary: `调用工具：\`${toolName}\`${target}` };
+        }
+        const failed = Boolean(item.error || item.status === "failed" || item.status === "error");
+        const detail = cleanSnippet(
+          item.error?.message || (typeof item.error === "string" ? item.error : "")
+          || (typeof item.output === "string" ? item.output : typeof item.result === "string" ? item.result : item.result?.text || ""),
+          secrets,
+          150,
+        );
+        return {
+          type: item.type, toolCall: true,
+          summary: `${failed ? "[失败]" : "[成功]"} 工具 \`${toolName}\`${target}${detail ? `\n输出：${detail}` : ""}`,
+        };
+      }
+      case "reasoning": {
+        if (!completed) return null;
+        const snippet = cleanSnippet(item.text, secrets, 180);
+        return { type: item.type, summary: snippet || "完成一段分析" };
+      }
       default:
         return null;
     }

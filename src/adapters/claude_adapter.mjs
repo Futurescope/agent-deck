@@ -110,12 +110,17 @@ function stopWorker(child) {
   }
 }
 
-function redactText(value, secrets = []) {
+function redactText(value, secrets = [], maxLen = 180) {
   let text = String(value ?? "");
   for (const key of secrets) {
     if (typeof key === "string" && key && !key.includes("••••")) text = text.replaceAll(key, "••••");
   }
-  return text.slice(0, 400);
+  text = text
+    .replace(/(\bhttps?:\/\/)[^\s/?#<>"\\]+@/gi, "$1")
+    .replace(/(\bBearer\s+["']?)[a-z\d._~+/%=•-]+/gi, "$1••••")
+    .replace(/\bsk-[a-z\d._~+/%=•-]+/gi, "••••")
+    .replace(/\s+/g, " ").trim();
+  return text.length > maxLen ? `${text.slice(0, maxLen).trimEnd()}…` : text;
 }
 
 /** Claude Code CLI 适配器实现。 */
@@ -158,21 +163,54 @@ export class ClaudeAdapter extends BaseAdapter {
         } else if (block?.type === "thinking") {
           events.push({ type: "reasoning", summary: "完成一段分析" });
         } else if (block?.type === "tool_use") {
-          const name = String(block.name || "");
+          const name = redactText(block.name || "", secrets, 60);
           if (name === "Bash" || name === "PowerShell") {
-            events.push({ type: "command_execution", toolCall: true, summary: "执行工作区命令" });
+            const cmd = redactText(block.input?.command || "", secrets, 110);
+            events.push({ type: "command_execution", toolCall: true, summary: cmd ? `执行命令：\`${cmd}\`` : "执行工作区命令" });
           } else if (name === "Edit" || name === "Write" || name === "NotebookEdit") {
             const file = block.input?.file_path || block.input?.path;
+            const fileLabel = typeof file === "string" && file ? redactText(file, secrets, 80) : "";
             events.push({
               type: "file_change",
               toolCall: true,
               files: typeof file === "string" && file ? [file] : [],
-              summary: "记录 1 项文件变更",
+              summary: fileLabel ? `修改文件：\`${fileLabel}\`` : "记录 1 项文件变更",
+            });
+          } else if (name === "Read" || name === "Glob" || name === "Grep") {
+            const target = redactText(block.input?.file_path || block.input?.path || block.input?.pattern || "", secrets, 80);
+            events.push({
+              type: "custom_tool_call",
+              toolCall: true,
+              summary: `调用工具：\`${name}\`${target ? ` (${target})` : ""}`,
             });
           } else {
-            events.push({ type: "custom_tool_call", toolCall: true, summary: "工具调用结束" });
+            events.push({
+              type: "custom_tool_call",
+              toolCall: true,
+              summary: name ? `调用工具：\`${name}\`` : "工具调用结束",
+            });
           }
         }
+      }
+      return events;
+    }
+    if (evt.type === "user") {
+      const blocks = Array.isArray(evt.message?.content) ? evt.message.content : [];
+      const events = [];
+      for (const block of blocks) {
+        if (block?.type !== "tool_result") continue;
+        const raw = typeof block.content === "string"
+          ? block.content
+          : Array.isArray(block.content)
+            ? block.content.map((part) => (typeof part?.text === "string" ? part.text : "")).filter(Boolean).join(" ")
+            : "";
+        const out = redactText(raw, secrets, 150);
+        const tag = block.is_error ? "[失败]" : "[成功]";
+        events.push({
+          type: "custom_tool_call",
+          toolCall: false,
+          summary: `${tag} 工具调用结束${out ? `\n输出：${out}` : ""}`,
+        });
       }
       return events;
     }

@@ -129,6 +129,18 @@ function commandKind(event) {
   return /^(?:执行工作区命令|命令结束)/.test(summary) ? "command" : null;
 }
 
+/** 识别开始型事件文案，用于与紧邻同轮结束事件合并去重。 */
+function isStartSummary(summary = "") {
+  return /^(?:执行工作区命令|执行命令：|工具调用开始|调用工具：|协作工具开始|检索：)/.test(String(summary));
+}
+
+/** 识别结束型事件文案。 */
+function isEndSummary(summary = "") {
+  return /^(?:\[(?:成功|失败|结束)|命令结束|工具调用结束|协作工具结束)/.test(String(summary));
+}
+
+const TOOL_EVENT_TYPES = new Set(["command_execution", "mcp_tool_call", "custom_tool_call", "collab_tool_call", "web_search"]);
+
 /** 删除紧邻同轮完成事件的开始记录，保留仍在执行或无法配对的事件。 */
 function compactEvents(events, showReasoning) {
   const sorted = [...events].sort((a, b) => b.id - a.id);
@@ -136,10 +148,7 @@ function compactEvents(events, showReasoning) {
     if (event.eventType === "reasoning" && !showReasoning) return false;
     const newer = sorted[index - 1];
     const adjacentEnd = newer?.eventType === event.eventType && newer?.round === event.round;
-    return !(adjacentEnd && (
-      (event.summary === "执行工作区命令" && newer.summary?.startsWith("命令结束")) ||
-      (event.eventType === "web_search" && event.summary === "工具调用开始" && newer.summary === "工具调用结束")
-    ));
+    return !(adjacentEnd && TOOL_EVENT_TYPES.has(event.eventType) && isStartSummary(event.summary) && isEndSummary(newer.summary));
   });
   const groups = [];
   for (const event of rows) {
@@ -160,7 +169,25 @@ function eventOutcome(summary = "") {
   return "unknownResults";
 }
 
-/** 动态行由最新到最旧排列，聚合行保留可展开的原始事件。 */
+/** 提取单条工具/命令事件的状态标签与清理后的展示文本。 */
+function eventStatusBadge(t, type, summary = "") {
+  if (!TOOL_EVENT_TYPES.has(type) && type !== "command") return null;
+  if (/^\[失败|失败|\b(?:exit(?:ed with)?(?: code)?)\s*[:：]?\s*[1-9]\d*/i.test(summary) || /退出码\s*[1-9]\d*/.test(summary)) {
+    return { cls: "state-failed", text: t("eventFailed") };
+  }
+  if (/^\[成功|退出码\s*0\b/.test(summary)) {
+    return { cls: "success-badge", text: t("eventOk") };
+  }
+  if (isStartSummary(summary)) {
+    return { cls: "state-running", text: t("eventRunning") };
+  }
+  if (/^\[结束|命令结束|工具调用结束|协作工具结束/.test(summary)) {
+    return { cls: "", text: t("eventDone") };
+  }
+  return null;
+}
+
+/** 动态行由最新到最旧排列，聚合行保留可展开的原始事件，命令与输出分层显示。 */
 function eventRows(ctx) {
   const { t, ui, snapshot, fmt } = ctx;
   const rows = compactEvents(snapshot.events ?? [], ui.reasoning);
@@ -168,8 +195,15 @@ function eventRows(ctx) {
     const type = event.eventType;
     const label = ["command", "command_execution"].includes(type) ? "command"
       : type.startsWith("thread.") ? "session" : type.startsWith("turn.") ? "execution" : type.endsWith("_tool_call") ? "tool" : type;
+    const raw = String(event.summary ?? "");
+    const status = eventStatusBadge(t, type, raw);
+    const [firstLine, ...restLines] = raw.split(/\r?\n/);
+    const headline = firstLine.replace(/^\[(?:成功|失败(?:\s*·\s*退出码\s*-?\d+)?|结束)\]\s*/, "");
+    const output = restLines.join("\n").trim();
     return `<div class="event-row" data-scroll-anchor="event:${esc(event.id)}"><span class="event-glyph">${icon(label === "command" ? "terminal" : label === "file_change" ? "diff" : "log", 15)}</span>
-      <div><span class="event-label">${esc(t(label))}</span><div class="event-text">${inlineMarkdown(event.summary)}</div></div>
+      <div class="event-body"><div class="event-head"><span class="event-label">${esc(t(label))}</span>${status ? `<span class="badge event-status ${status.cls}">${esc(status.text)}</span>` : ""}</div>
+        <div class="event-text">${inlineMarkdown(headline)}</div>
+        ${output ? `<pre class="event-output">${esc(output)}</pre>` : ""}</div>
       <time title="${esc(fmt.date(event.createdAt))}">${esc(fmt.relative(event.createdAt))}</time>
     </div>`;
   };
@@ -344,7 +378,8 @@ function timelineCard({ t, taskDate }, entry, increment) {
   const copy = button(stage === "accepted" ? "copy-summary" : "copy-message", t("copyMessage"), {
     id, symbol: "copy", iconOnly: true, kind: "ghost timeline-copy",
   });
-  return `<li class="timeline-node is-${stage}${phase ? ` phase-${phase}` : ""}${stage === "final" ? " is-milestone-final" : ""}">
+  const direction = ["brief", "feedback", "accepted", "human"].includes(stage) ? "is-outgoing" : "is-incoming";
+  return `<li class="timeline-node ${direction} is-${stage}${phase ? ` phase-${phase}` : ""}${stage === "final" ? " is-milestone-final" : ""}">
     <article class="timeline-card" data-scroll-anchor="message:${esc(id)}">
       <header class="timeline-card-head"><span class="badge timeline-stage">${esc(label)}</span>
         ${["brief", "worker"].includes(stage) ? `<span class="timeline-round">${esc(t("round", round))}</span>` : ""}

@@ -63,6 +63,7 @@ const labels = {
   showReasoningHelp: ["打开后，动态里会多显示执行器已记录的分析步骤。", "Include the worker’s recorded reasoning steps in the activity feed."],
   groupedCommands: ["连续执行了 {0} 次命令", "{0} consecutive commands"], success: ["{0} 成功", "{0} succeeded"],
   failures: ["{0} 失败", "{0} failed"], unknownResults: ["{0} 状态未报告", "{0} unreported"],
+  eventOk: ["成功", "OK"], eventFailed: ["失败", "Failed"], eventRunning: ["进行中", "Running"], eventDone: ["已结束", "Done"],
   command: ["命令", "Command"], reasoning: ["分析", "Reasoning"], file_change: ["文件改动", "File changes"], spawn: ["启动", "Start"],
   file_reverted: ["文件回滚", "File reverted"], agent_message: ["执行器消息", "Worker message"], web_search: ["检索", "Search"],
   warning: ["告警", "Warning"], error: ["错误", "Error"], session: ["会话", "Session"], tool: ["工具调用", "Tool call"],

@@ -94,8 +94,10 @@ function buildMockData() {
     { id: 25, round: 1, eventType: "warning", summary: "[失败] 检索代码关键字与注解引用", createdAt: new Date(Date.now() - 130_000).toISOString() },
     { id: 26, round: 1, eventType: "reasoning", summary: "思考中：planning file structure...", createdAt: new Date(Date.now() - 120_000).toISOString() },
     { id: 27, round: 1, eventType: "file_change", summary: "已修改文件：router.mjs、server.mjs", createdAt: new Date(Date.now() - 60_000).toISOString() },
-    { id: 28, round: 1, eventType: "agent_message", summary: "阶段汇报：已完成 [router.mjs](/D:/Projects/agent-deck/src/core/router.mjs) 与 [server.mjs](D:/Projects/agent-deck/src/server.mjs) 核心改动。", createdAt: new Date(Date.now() - 20_000).toISOString() },
-    { id: 29, round: 1, eventType: "turn.completed", summary: "本轮完成（净输入 42,100 / 缓存命中 95% / 输出 8,420 tokens）", createdAt: now },
+    { id: 28, round: 1, eventType: "mcp_tool_call", summary: "调用工具：`fs/read_file` (src/core/router.mjs)", createdAt: new Date(Date.now() - 40_000).toISOString() },
+    { id: 29, round: 1, eventType: "mcp_tool_call", summary: "[成功] 工具 `fs/read_file` (src/core/router.mjs)\n输出：export function resolveRoutingDecision(...)", createdAt: new Date(Date.now() - 35_000).toISOString() },
+    { id: 30, round: 1, eventType: "agent_message", summary: "阶段汇报：已完成 [router.mjs](/D:/Projects/agent-deck/src/core/router.mjs) 与 [server.mjs](D:/Projects/agent-deck/src/server.mjs) 核心改动。", createdAt: new Date(Date.now() - 20_000).toISOString() },
+    { id: 31, round: 1, eventType: "turn.completed", summary: "本轮完成（净输入 42,100 / 缓存命中 95% / 输出 8,420 tokens）", createdAt: now },
   );
 
   const snapshot = {
@@ -655,6 +657,15 @@ async function main() {
     assert.deepEqual(workerMetrics, ["14", "19", "840,000", "8,420", "95%", "8% / 2%"], "线程遥测缺失字段从账本按字段回填");
     assert.equal(await evalFrame(`return doc.querySelector('.task-header [data-id="changes"]').hasAttribute('data-tip');`), false,
       "查看改动按钮应省略重复的气泡");
+    const richEvent = await evalFrame(`
+      const status = doc.querySelector('.event-status')?.textContent || '';
+      const output = doc.querySelector('.event-output')?.textContent || '';
+      const rawPairs = [...doc.querySelectorAll('.event-text')].filter(el => el.textContent.includes('调用工具：')).length;
+      return { status, output, rawPairs };
+    `);
+    assert.equal(richEvent.status, "成功", "完成的工具调用应显示成功状态标签");
+    assert.ok(richEvent.output.includes("resolveRoutingDecision"), "完成的工具调用应展示缩略输出块");
+    assert.equal(richEvent.rawPairs, 0, "紧邻的工具开始记录应与结束记录合并去重");
     await assertNoHorizontalOverflow("1440px-tasks");
     await shot("1440-tasks-light.png");
 
@@ -763,6 +774,13 @@ async function main() {
     assert.equal(timeline.previewLines, "2");
     assert.equal(timeline.fullFinals.length, 2);
     assert.match(timeline.fullFinals[1], /Ready for final build verification/);
+    const bubbleAlign = await evalFrame(`
+      const outgoing = doc.querySelector('.timeline-node.is-outgoing .timeline-card').getBoundingClientRect();
+      const incoming = doc.querySelector('.timeline-node.is-incoming .timeline-card').getBoundingClientRect();
+      return { outLeft: outgoing.left, outRight: outgoing.right, inLeft: incoming.left, inRight: incoming.right };
+    `);
+    assert.ok(bubbleAlign.outLeft > bubbleAlign.inLeft && bubbleAlign.outRight > bubbleAlign.inRight,
+      `执行脉络应为对话气泡：主控发出居右、执行器返回居左: ${JSON.stringify(bubbleAlign)}`);
     await assertNoHorizontalOverflow("1440px-timeline");
     await shot("1440-timeline-light.png");
     await evalFrame(`doc.querySelector('.timeline-brief summary').click();`);

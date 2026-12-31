@@ -944,6 +944,46 @@ async function testCodexPromptsAndTaskRouting(tmpBase) {
   } finally {
     roleDb.close();
   }
+
+  // 8. 验证丰富且脱敏的工具/命令/文件/输出事件摘要
+  const secret = "sk-fixture-rich-secret";
+  const codexCmdStart = adapter.parseEvent({
+    type: "item.started",
+    item: { type: "command_execution", command: `git status Bearer ${secret}` },
+  }, [secret]);
+  assert.ok(codexCmdStart.summary.includes("git status") && !codexCmdStart.summary.includes(secret));
+  const codexCmdEnd = adapter.parseEvent({
+    type: "item.completed",
+    item: { type: "command_execution", command: "npm test", exit_code: 1, aggregated_output: `FAIL test_a ${secret}` },
+  }, [secret]);
+  assert.ok(codexCmdEnd.summary.startsWith("[失败 · 退出码 1]"));
+  assert.ok(codexCmdEnd.summary.includes("npm test") && codexCmdEnd.summary.includes("输出：FAIL test_a") && !codexCmdEnd.summary.includes(secret));
+  const codexFiles = adapter.parseEvent({
+    type: "item.completed",
+    item: { type: "file_change", changes: [{ path: "src/a.mjs" }, { path: "src/b.mjs" }] },
+  });
+  assert.ok(codexFiles.summary.includes("src/a.mjs") && codexFiles.summary.includes("src/b.mjs"));
+  const codexToolStart = adapter.parseEvent({
+    type: "item.started",
+    item: { type: "mcp_tool_call", server: "fs", tool: "read_file", arguments: { path: "src/app.mjs", token: secret } },
+  }, [secret]);
+  assert.ok(codexToolStart.summary.includes("fs/read_file") && codexToolStart.summary.includes("src/app.mjs") && !codexToolStart.summary.includes(secret));
+  const codexToolEnd = adapter.parseEvent({
+    type: "item.completed",
+    item: { type: "mcp_tool_call", server: "fs", tool: "read_file", status: "ok", result: { text: `line1 ok ${secret}` } },
+  }, [secret]);
+  assert.ok(codexToolEnd.summary.startsWith("[成功]") && codexToolEnd.summary.includes("fs/read_file") && !codexToolEnd.summary.includes(secret));
+
+  const claudeToolUse = claudeAdapter.parseEvent({
+    type: "assistant",
+    message: { content: [{ type: "tool_use", name: "Bash", input: { command: `node -v ${secret}` } }] },
+  }, [secret]);
+  assert.ok(claudeToolUse[0].summary.includes("node -v") && !claudeToolUse[0].summary.includes(secret));
+  const claudeToolRes = claudeAdapter.parseEvent({
+    type: "user",
+    message: { content: [{ type: "tool_result", is_error: true, content: `boom ${secret}` }] },
+  }, [secret]);
+  assert.ok(claudeToolRes[0].summary.startsWith("[失败]") && claudeToolRes[0].summary.includes("输出：boom") && !claudeToolRes[0].summary.includes(secret));
 }
 
 async function main() {
