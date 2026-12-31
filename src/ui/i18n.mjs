@@ -167,6 +167,8 @@ const labels = {
   taskRole_debug: ["深度排障", "Deep Debugging"], taskRole_mechanical: ["批处理 / 单测", "Mechanical & Tests"],
   codexPromptsTitle: ["Codex CLI 提示词配置", "Codex CLI prompts"],
   codexPromptsHelp: ["设置调用 Codex CLI 时注入的全局默认系统或自定义提示词。原生默认不注入覆盖。", "Set the default system or custom developer prompt injected into Codex CLI. Native default sends no override."],
+  promptFallbackSummary: ["全局兜底与预设预览", "Global fallback & preset preview"],
+  promptFallbackLabel: ["全局兜底提示词", "Global fallback prompt"],
   promptModeSystem: ["系统提示词", "System preset"], promptModeCustom: ["自定义提示词", "Custom prompt"],
   promptModeInherit: ["沿用模型 / 全局默认", "Inherit model / global default"],
   promptModeSystemShort: ["系统预设", "System preset"], promptModeCustomShort: ["自定义", "Custom"],

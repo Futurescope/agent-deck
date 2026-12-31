@@ -1472,13 +1472,27 @@ async function submitSettings(key, form) {
     patch = { prompts: { snippets } };
   } else if (key === "codex-prompts") {
     const cfg = snapshot.config.prompts ?? {};
-    const defaultMode = fields.defaultMode?.value === "custom" ? "custom" : "system";
+    const ref = fields.defaultPromptRef?.value ?? `system:${cfg.defaultPresetId || "system_default"}`;
+    let defaultMode = "system";
+    let defaultPresetId = cfg.defaultPresetId ?? "system_default";
+    let defaultCustomPromptId = cfg.defaultCustomPromptId ?? "";
+    let defaultCustomText = fields.defaultCustomText?.value.trim() ?? cfg.defaultCustomText ?? "";
+    if (ref === "custom:__inline__") {
+      defaultMode = "custom";
+      defaultCustomPromptId = "";
+    } else if (ref.startsWith("custom:")) {
+      defaultMode = "custom";
+      defaultCustomPromptId = ref.slice("custom:".length);
+    } else {
+      defaultMode = "system";
+      defaultPresetId = ref.startsWith("system:") ? (ref.slice("system:".length) || "system_default") : ref;
+    }
     patch = {
       prompts: {
         defaultMode,
-        defaultPresetId: fields.defaultPresetId?.value ?? cfg.defaultPresetId ?? "system_default",
-        defaultCustomPromptId: fields.defaultCustomPromptId?.value ?? cfg.defaultCustomPromptId ?? "",
-        defaultCustomText: fields.defaultCustomText?.value.trim() ?? cfg.defaultCustomText ?? "",
+        defaultPresetId,
+        defaultCustomPromptId,
+        defaultCustomText,
       },
     };
   } else if (key === "prompt-editor") {
@@ -1585,20 +1599,31 @@ root.addEventListener("input", (event) => {
   if (key && element.name && (element.type !== "radio" || element.checked)) {
     ui.forms.set(key, { ...ui.forms.get(key), [element.name]: element.type === "checkbox" ? element.checked : element.value });
     if (key === "provider" && ["baseUrl", "apiKey"].includes(element.name) && ui.probes.delete("editor")) render();
-    if (key === "codex-prompts" && element.name === "defaultPresetId") {
+    if (key === "codex-prompts" && element.name === "defaultPromptRef") {
       syncPromptPresetPreview(form, element.value);
     }
   }
 });
 
-/** 在不重建 select 节点的情况下，实时同步系统提示词描述与预览正文。 */
-function syncPromptPresetPreview(form, presetId) {
-  const preset = (snapshot.promptPresets ?? []).find((item) => item.id === presetId);
+/** 在不重建 select 节点的情况下，实时同步全局兜底提示词的描述与预览正文。 */
+function syncPromptPresetPreview(form, ref) {
+  const desc = form.querySelector("[data-prompt-desc]");
+  const preview = form.querySelector("[data-prompt-preview]");
+  if (!desc && !preview) return;
+  if (typeof ref === "string" && ref.startsWith("custom:")) {
+    if (ref === "custom:__inline__") return;
+    const cid = ref.slice("custom:".length);
+    const custom = (snapshot.config?.prompts?.customPrompts ?? []).find((item) => item.id === cid);
+    if (!custom) return;
+    if (desc) desc.textContent = custom.description || "";
+    if (preview) preview.textContent = custom.content || "";
+    return;
+  }
+  const pid = typeof ref === "string" && ref.startsWith("system:") ? ref.slice("system:".length) : ref;
+  const preset = (snapshot.promptPresets ?? []).find((item) => item.id === pid);
   if (!preset) return;
   const descKey = locale() === "en" ? "descriptionEn" : "descriptionZh";
-  const desc = form.querySelector("[data-prompt-desc]");
   if (desc) desc.textContent = preset[descKey] || "";
-  const preview = form.querySelector("[data-prompt-preview]");
   if (preview) preview.textContent = preset.content || t("promptNativeNote");
 }
 

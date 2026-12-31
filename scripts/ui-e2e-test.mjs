@@ -1032,39 +1032,39 @@ async function main() {
     assert.equal(layoutMetrics.sideBySide, true, "1440px 下两列卡片应并排显示");
     assert.ok(layoutMetrics.widestCard <= layoutMetrics.wrapW * 0.55, `设置页不应再有跨整行的超长卡片: ${JSON.stringify(layoutMetrics)}`);
 
-    // 新建自定义提示词并设为全局默认
+    // 新建自定义提示词，并展开折叠的全局兜底设置测试实时预览与保存
     await clickFrame('[data-action="add-prompt"]');
-    // 先回归验证系统提示词下拉切换时，描述与预览正文实时同步
+    await evalFrame(`doc.querySelector('[data-disclosure="prompts:fallback"] summary').click();`);
     await evalFrame(`
       const form = doc.querySelector('form[data-form="codex-prompts"]');
-      const sel = form.elements.defaultPresetId;
-      sel.value = 'mechanical_batch';
+      const sel = form.elements.defaultPromptRef;
+      sel.value = 'system:mechanical_batch';
       sel.dispatchEvent(new Event('input', { bubbles: true }));
     `);
     const mechPreview = await evalFrame(`
       const form = doc.querySelector('form[data-form="codex-prompts"]');
       return {
-        value: form.elements.defaultPresetId.value,
+        value: form.elements.defaultPromptRef.value,
         desc: form.querySelector('[data-prompt-desc]')?.textContent || '',
         preview: form.querySelector('[data-prompt-preview]')?.textContent || '',
       };
     `);
-    assert.equal(mechPreview.value, "mechanical_batch");
+    assert.equal(mechPreview.value, "system:mechanical_batch");
     assert.ok(mechPreview.desc.includes("批处理") && mechPreview.preview.includes("batch-editing"), `切换预设应实时更新预览: ${JSON.stringify(mechPreview)}`);
     await evalFrame(`
       const form = doc.querySelector('form[data-form="codex-prompts"]');
-      const sel = form.elements.defaultPresetId;
-      sel.value = 'system_default';
+      const sel = form.elements.defaultPromptRef;
+      sel.value = 'system:system_default';
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     `);
     const nativePreview = await evalFrame(`
       const form = doc.querySelector('form[data-form="codex-prompts"]');
       return {
-        value: form.elements.defaultPresetId.value,
+        value: form.elements.defaultPromptRef.value,
         preview: form.querySelector('[data-prompt-preview]')?.textContent || '',
       };
     `);
-    assert.equal(nativePreview.value, "system_default");
+    assert.equal(nativePreview.value, "system:system_default");
     assert.ok(nativePreview.preview.includes("原生默认"), `切回原生默认应同步恢复原生提示词说明: ${JSON.stringify(nativePreview)}`);
     await evalFrame(`
       const form = doc.querySelector('form[data-form="prompt-editor"]');
@@ -1077,19 +1077,14 @@ async function main() {
     assert.ok(await evalFrame(`return doc.querySelector('.prompts-card').innerText.includes('严格代码审查');`), "新建自定义提示词应立即显示在列表中");
 
     await evalFrame(`
-      const radio = doc.querySelector('form[data-form="codex-prompts"] input[value="custom"]');
-      radio.checked = true;
-      radio.dispatchEvent(new Event('change', { bubbles: true }));
-    `);
-    await sleep(150);
-    await evalFrame(`
       const form = doc.querySelector('form[data-form="codex-prompts"]');
-      const customId = form.elements.defaultCustomPromptId.options[1]?.value || '';
-      form.elements.defaultCustomPromptId.value = customId;
-      form.requestSubmit();
+      const customId = window.parent.__HOST__.snapshot.config.prompts.customPrompts[0]?.id || '';
+      form.elements.defaultPromptRef.value = 'custom:' + customId;
+      form.elements.defaultPromptRef.dispatchEvent(new Event('change', { bubbles: true }));
+      doc.querySelector('form[data-form="codex-prompts"]').requestSubmit();
     `);
     await sleep(250);
-    assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.prompts.defaultMode;`), "custom", "全局提示词模式应保存为 custom");
+    assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.prompts.defaultMode;`), "custom", "全局兜底提示词模式应保存为 custom");
 
     // 配置单个模型的能力标签与专属提示词
     await evalFrame(`

@@ -394,27 +394,62 @@ function summarizePromptBinding(entry, snapshot, t, locale) {
   return "";
 }
 
-/** Codex CLI 全局默认提示词与自定义提示词库卡片。 */
+/** 编码全局兜底提示词为单一下拉值。 */
+function encodeGlobalFallback(cfg = {}) {
+  if (cfg.defaultMode === "custom") {
+    return cfg.defaultCustomPromptId ? `custom:${cfg.defaultCustomPromptId}` : "custom:__inline__";
+  }
+  return `system:${cfg.defaultPresetId || "system_default"}`;
+}
+
+/** Codex CLI 提示词卡片：前置自定义提示词库，全局兜底与内置预设预览折叠在下方。 */
 function codexPromptsCard(ctx) {
   const { t, ui, snapshot, locale, busy } = ctx;
   const cfg = snapshot.config.prompts ?? {};
   const presets = snapshot.promptPresets ?? [];
   const customPrompts = cfg.customPrompts ?? [];
   const draft = ui.forms.get("codex-prompts") ?? {};
-  const defaultMode = draft.defaultMode ?? (cfg.defaultMode === "custom" ? "custom" : "system");
-  const defaultPresetId = draft.defaultPresetId ?? cfg.defaultPresetId ?? "system_default";
-  const defaultCustomPromptId = draft.defaultCustomPromptId ?? cfg.defaultCustomPromptId ?? "";
-  const selectedPreset = presets.find((item) => item.id === defaultPresetId) ?? presets[0];
+  const defaultRef = draft.defaultPromptRef ?? encodeGlobalFallback(cfg);
   const presetDescKey = locale === "en" ? "descriptionEn" : "descriptionZh";
 
-  const presetOptions = presets.map((item) => [item.id, presetName(item, locale)]);
-  const customOptions = [
-    ["", t("promptInlineOption")],
-    ...customPrompts.map((item) => [item.id, item.name]),
-  ];
-  const previewContent = selectedPreset?.content
-    ? esc(selectedPreset.content)
-    : esc(t("promptNativeNote"));
+  let activeLabel = t("promptNativeShort");
+  let previewDesc = "";
+  let previewText = t("promptNativeNote");
+  let isInlineCustom = false;
+  if (defaultRef === "custom:__inline__") {
+    activeLabel = t("promptModeCustomShort");
+    isInlineCustom = true;
+  } else if (defaultRef.startsWith("custom:")) {
+    const cid = defaultRef.slice("custom:".length);
+    const custom = customPrompts.find((item) => item.id === cid);
+    if (custom) {
+      activeLabel = custom.name;
+      previewDesc = custom.description || "";
+      previewText = custom.content || "";
+    }
+  } else {
+    const pid = defaultRef.startsWith("system:") ? defaultRef.slice("system:".length) : defaultRef;
+    const preset = presets.find((item) => item.id === pid) ?? presets[0];
+    if (preset) {
+      activeLabel = presetName(preset, locale);
+      previewDesc = preset[presetDescKey] || "";
+      previewText = preset.content || t("promptNativeNote");
+    }
+  }
+
+  const fallbackOptions = [
+    `<optgroup label="${esc(t("promptModeSystem"))}">${presets.map((preset) => {
+      const val = `system:${preset.id}`;
+      return `<option value="${esc(val)}" ${defaultRef === val ? "selected" : ""}>${esc(presetName(preset, locale))}</option>`;
+    }).join("")}</optgroup>`,
+    `<optgroup label="${esc(t("promptModeCustom"))}">${[
+      ...customPrompts.map((item) => {
+        const val = `custom:${item.id}`;
+        return `<option value="${esc(val)}" ${defaultRef === val ? "selected" : ""}>${esc(item.name)}</option>`;
+      }),
+      `<option value="custom:__inline__" ${defaultRef === "custom:__inline__" ? "selected" : ""}>${esc(t("promptInlineOption"))}</option>`,
+    ].join("")}</optgroup>`,
+  ].join("");
 
   const editingItem = ui.promptEditor
     ? customPrompts.find((item) => item.id === ui.promptEditor)
@@ -444,35 +479,28 @@ function codexPromptsCard(ctx) {
     </div>`;
   }).join("");
 
+  const fallbackBody = `<form class="settings-form snippet-panel" data-form="codex-prompts">
+    <label class="field"><span>${esc(t("promptFallbackLabel"))}</span>
+      <select name="defaultPromptRef" data-rerender="true" data-focus-key="codex-prompts:defaultPromptRef">${fallbackOptions}</select>
+    </label>
+    ${isInlineCustom
+      ? field(ctx, "codex-prompts", "defaultCustomText", t("promptInlineLabel"), cfg.defaultCustomText, { rows: 3, max: 12000, placeholder: t("promptInlinePlaceholder") })
+      : `<small class="muted" data-prompt-desc>${esc(previewDesc)}</small>
+         <pre class="prompt-preview" data-prompt-preview>${esc(previewText)}</pre>`}
+    <div class="form-actions">${saveButton(ctx)}</div>
+  </form>`;
+
   return `<section class="card panel prompts-card" data-scroll-anchor="prompts">
     <div class="panel-heading">
       <h2 tabindex="0" data-tip="${esc(t("codexPromptsHelp"))}">${icon("chat", 17)}${esc(t("codexPromptsTitle"))}</h2>
       ${button("add-prompt", t("addPrompt"), { symbol: "plus", disabled: busy("config") })}
     </div>
-    <form class="settings-form" data-form="codex-prompts">
-      <div class="presets two-col">
-        <label class="preset">
-          <input type="radio" name="defaultMode" data-rerender="true" data-focus-key="codex-prompts:mode-system" value="system" ${defaultMode === "system" ? "checked" : ""}>
-          <strong>${esc(t("promptModeSystem"))}</strong>
-        </label>
-        <label class="preset">
-          <input type="radio" name="defaultMode" data-rerender="true" data-focus-key="codex-prompts:mode-custom" value="custom" ${defaultMode === "custom" ? "checked" : ""}>
-          <strong>${esc(t("promptModeCustom"))}</strong>
-        </label>
-      </div>
-      ${defaultMode === "system"
-        ? `${field(ctx, "codex-prompts", "defaultPresetId", t("promptPresetSelect"), defaultPresetId, { choices: presetOptions, rerender: true })}
-           ${selectedPreset ? `<small class="muted" data-prompt-desc>${esc(selectedPreset[presetDescKey] || "")}</small>` : ""}
-           ${disclosure("prompts:preview", `<span>${esc(t("promptPreviewToggle"))}</span>`, `<pre class="prompt-preview" data-prompt-preview>${previewContent}</pre>`, "custom-rules-fold")}`
-        : `${field(ctx, "codex-prompts", "defaultCustomPromptId", t("promptCustomSelect"), defaultCustomPromptId, { choices: customOptions, rerender: true })}
-           ${!defaultCustomPromptId ? field(ctx, "codex-prompts", "defaultCustomText", t("promptInlineLabel"), cfg.defaultCustomText, { rows: 3, max: 12000, placeholder: t("promptInlinePlaceholder") }) : ""}`}
-      <div class="form-actions">${saveButton(ctx)}</div>
-    </form>
     <div class="prompt-library">
       <div class="sub-section-head"><h3>${esc(t("promptLibrary"))}</h3><span class="count">${customPrompts.length}</span></div>
       ${editorHtml}
       ${libraryRows || (ui.promptEditor == null ? `<p class="muted">${esc(t("promptEmptyLibrary"))}</p>` : "")}
     </div>
+    ${disclosure("prompts:fallback", `<span>${esc(t("promptFallbackSummary"))}</span><small class="count">${esc(activeLabel)}</small>`, fallbackBody, "custom-rules-fold", false)}
     ${promptSnippetsSection(ctx)}
   </section>`;
 }
