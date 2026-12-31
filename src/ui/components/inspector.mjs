@@ -7,6 +7,7 @@ import { disclosure, esc, facts, icon, lineCounts } from "./common.mjs";
  */
 export function channelLabel(task, snapshot, t) {
   if (task.provider === "codex-plus") return t("channelCodex");
+  if (task.provider === "claude-cli") return t("channelClaude");
   const kind = task.channelKind;
   const known = snapshot.modelPolicy?.eligibleModels?.find((entry) => entry.provider === task.provider && entry.model === task.model);
   if (task.provider === "magpie") {

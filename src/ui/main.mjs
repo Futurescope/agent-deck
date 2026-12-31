@@ -19,7 +19,7 @@ const ui = {
   search: { tasks: "", files: "", models: "" }, taskFilter: "all", fileFilter: "all", timelineFilter: "all",
   requestedTask: undefined, diffs: new Map(), diffSignatures: new Map(), cancelling: new Set(),
   forms: new Map(), models: null, provider: null, probes: new Map(), environment: null,
-  promptEditor: null, modelProfileKey: "", modelProfileCaps: null,
+  promptEditor: null, snippetEditor: null, modelProfileKey: "", modelProfileCaps: null,
 };
 
 let snapshot = { tasks: [] };
@@ -82,6 +82,12 @@ updateDialog.addEventListener("close", () => {
   upgradeCommand.hidden = true;
 });
 dialog.after(updateDialog);
+
+const transferDialog = document.createElement("dialog");
+transferDialog.className = "transfer-dialog";
+transferDialog.setAttribute("aria-label", "AgentDeck Config Transfer");
+updateDialog.after(transferDialog);
+let pendingImportPatch = null;
 let installRequestError = "";
 
 const tooltip = document.createElement("div");
@@ -159,7 +165,7 @@ function closeDialog(target, returnValue = target.returnValue) {
   setTimeout(() => { target.classList.remove("is-closing"); target.close(returnValue); }, 140);
 }
 
-for (const modal of [dialog, updateDialog]) {
+for (const modal of [dialog, updateDialog, transferDialog]) {
   modal.addEventListener("cancel", (event) => { event.preventDefault(); closeDialog(modal, "cancel"); });
   modal.addEventListener("close", hideTip);
 }
@@ -324,7 +330,8 @@ updateDialog.addEventListener("click", async (event) => {
     return;
   }
   if (action === "open-release") {
-    const url = snapshot.updateStatus?.releaseUrl || "https://github.com/BigBlueBaby/agent-deck/releases";
+    const repo = snapshot.config?.ui?.updateRepo || "Futurescope/agent-deck";
+    const url = snapshot.updateStatus?.releaseUrl || `https://github.com/${repo}/releases`;
     try {
       if (app) await app.openLink({ url }, { timeout: connectionTimeout });
     } catch {
@@ -1064,6 +1071,24 @@ const actions = {
     if (ui.promptEditor === id) openPromptEditor(null);
     toast(t("saved"));
   }),
+  "add-snippet": () => openSnippetEditor(""),
+  "edit-snippet": (id) => openSnippetEditor(id),
+  "close-snippet": () => openSnippetEditor(null),
+  "delete-snippet": (id) => perform("config", async () => {
+    const list = snapshot.config.prompts?.snippets ?? [];
+    const target = list.find((item) => item.id === id);
+    if (!target || !await confirmAction(t("snippetDeleteConfirm", target.name), t("remove"))) return;
+    await saveConfig({ prompts: { snippets: list.filter((item) => item.id !== id) } });
+    if (ui.snippetEditor === id) openSnippetEditor(null);
+    toast(t("saved"));
+  }),
+  "copy-var": (token) => perform("copy", async () => {
+    if (!token) return;
+    await copyText(token);
+    toast(t("copied"));
+  }, { redraw: false }),
+  "export-config": () => openExportDialog(),
+  "import-config": () => openImportDialog(),
   "edit-model-profile": (key) => openModelProfile(key),
   "close-model-profile": () => openModelProfile(""),
   "toggle-model-cap": (capId) => {
@@ -1098,6 +1123,269 @@ function openPromptEditor(id) {
   render();
   if (id !== null) root.querySelector('[data-focus-key="prompt-editor:name"]')?.focus();
 }
+
+/** 打开复用片段编辑器或清空草稿。 */
+function openSnippetEditor(id) {
+  ui.snippetEditor = id;
+  ui.forms.delete("snippet-editor");
+  render();
+  if (id !== null) root.querySelector('[data-focus-key="snippet-editor:name"]')?.focus();
+}
+
+/** 构建严格脱敏的可迁移配置对象（不含任何 API Key、网关地址或本机路径）。 */
+function buildExportProfile(cfg = {}) {
+  return {
+    format: "agent-deck-profile",
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    prompts: {
+      defaultMode: cfg.prompts?.defaultMode === "custom" ? "custom" : "system",
+      defaultPresetId: cfg.prompts?.defaultPresetId || "system_default",
+      defaultCustomPromptId: cfg.prompts?.defaultCustomPromptId || "",
+      defaultCustomText: cfg.prompts?.defaultCustomText || "",
+      customPrompts: (cfg.prompts?.customPrompts ?? []).map(({ id, name, description, content }) => ({ id, name, description: description || "", content })),
+      snippets: (cfg.prompts?.snippets ?? []).map(({ id, name, content }) => ({ id, name, content })),
+    },
+    modelProfiles: structuredClone(cfg.modelProfiles ?? {}),
+    routing: {
+      quotaMode: cfg.routing?.quotaMode || "balanced",
+      balancedThresholds: structuredClone(cfg.routing?.balancedThresholds ?? { ecoRemainingPercent: 25, freeRemainingPercent: 10 }),
+      slotOverrides: structuredClone(cfg.routing?.slotOverrides ?? {}),
+      taskRoutes: structuredClone(cfg.routing?.taskRoutes ?? {}),
+    },
+    guardrails: {
+      activePreset: cfg.guardrails?.activePreset || "generic",
+      customRules: [...(cfg.guardrails?.customRules ?? [])],
+      disableNestedSubagents: cfg.guardrails?.disableNestedSubagents !== false,
+    },
+  };
+}
+
+/** 严格过滤导入 JSON，仅提取白名单字段，丢弃 providers/runtimes/apiKey 及未知属性。 */
+function sanitizeImportedProfile(rawText) {
+  let data;
+  try {
+    data = JSON.parse(String(rawText || ""));
+  } catch {
+    throw new Error("importInvalidJson");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("importInvalidJson");
+  const patch = {};
+  const counts = { prompts: 0, snippets: 0, profiles: 0, routes: 0 };
+  if (data.prompts && typeof data.prompts === "object" && !Array.isArray(data.prompts)) {
+    const p = data.prompts;
+    const prompts = {};
+    if (p.defaultMode === "system" || p.defaultMode === "custom") prompts.defaultMode = p.defaultMode;
+    if (typeof p.defaultPresetId === "string") prompts.defaultPresetId = p.defaultPresetId;
+    if (typeof p.defaultCustomPromptId === "string") prompts.defaultCustomPromptId = p.defaultCustomPromptId;
+    if (typeof p.defaultCustomText === "string") prompts.defaultCustomText = p.defaultCustomText;
+    if (Array.isArray(p.customPrompts)) {
+      prompts.customPrompts = p.customPrompts
+        .filter((item) => item && typeof item === "object" && String(item.name || "").trim() && String(item.content || "").trim())
+        .slice(0, 50)
+        .map((item) => ({
+          ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim().slice(0, 160) } : {}),
+          name: String(item.name).trim().slice(0, 100),
+          description: String(item.description || "").trim().slice(0, 300),
+          content: String(item.content).trim().slice(0, 12_000),
+        }));
+      counts.prompts = prompts.customPrompts.length;
+    }
+    if (Array.isArray(p.snippets)) {
+      prompts.snippets = p.snippets
+        .filter((item) => item && typeof item === "object" && String(item.name || "").trim() && String(item.content || "").trim())
+        .slice(0, 30)
+        .map((item) => ({
+          ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim().slice(0, 120) } : {}),
+          name: String(item.name).trim().slice(0, 60),
+          content: String(item.content).trim().slice(0, 4_000),
+        }));
+      counts.snippets = prompts.snippets.length;
+    }
+    if (Object.keys(prompts).length) patch.prompts = prompts;
+  }
+  if (data.modelProfiles && typeof data.modelProfiles === "object" && !Array.isArray(data.modelProfiles)) {
+    const modelProfiles = {};
+    for (const [key, val] of Object.entries(data.modelProfiles).slice(0, 200)) {
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      const promptMode = ["inherit", "system", "custom"].includes(val.promptMode) ? val.promptMode : "inherit";
+      modelProfiles[key.slice(0, 320)] = {
+        capabilities: Array.isArray(val.capabilities) ? val.capabilities.map((c) => String(c || "").trim()).filter(Boolean).slice(0, 20) : [],
+        notes: String(val.notes || "").trim().slice(0, 300),
+        reasoningEffort: String(val.reasoningEffort || "").trim().slice(0, 20),
+        promptMode,
+        promptId: promptMode === "inherit" ? "" : String(val.promptId || "").trim().slice(0, 160),
+        customPrompt: promptMode === "custom" ? String(val.customPrompt || "").trim().slice(0, 12_000) : "",
+      };
+      counts.profiles++;
+    }
+    if (counts.profiles) patch.modelProfiles = modelProfiles;
+  }
+  if (data.routing && typeof data.routing === "object" && !Array.isArray(data.routing)) {
+    const r = data.routing;
+    const routing = {};
+    if (["burst", "balanced", "free_only"].includes(r.quotaMode)) routing.quotaMode = r.quotaMode;
+    if (r.balancedThresholds && typeof r.balancedThresholds === "object") {
+      const { ecoRemainingPercent, freeRemainingPercent } = r.balancedThresholds;
+      if (Number.isInteger(ecoRemainingPercent) && Number.isInteger(freeRemainingPercent)) {
+        routing.balancedThresholds = {
+          ecoRemainingPercent: Math.max(0, Math.min(80, ecoRemainingPercent)),
+          freeRemainingPercent: Math.max(0, Math.min(80, freeRemainingPercent)),
+        };
+      }
+    }
+    if (r.slotOverrides && typeof r.slotOverrides === "object" && !Array.isArray(r.slotOverrides)) {
+      const slotOverrides = {};
+      for (const slot of ["plusPrimary", "plusBoost", "plusEco", "plusFlagship", "freeFast"]) {
+        if (typeof r.slotOverrides[slot] === "string") slotOverrides[slot] = r.slotOverrides[slot].slice(0, 350);
+      }
+      if (Object.keys(slotOverrides).length) routing.slotOverrides = slotOverrides;
+    }
+    if (r.taskRoutes && typeof r.taskRoutes === "object" && !Array.isArray(r.taskRoutes)) {
+      const taskRoutes = {};
+      for (const role of ["implement", "review", "debug", "mechanical"]) {
+        const entry = r.taskRoutes[role];
+        if (!entry || typeof entry !== "object") continue;
+        const promptMode = ["inherit", "system", "custom"].includes(entry.promptMode) ? entry.promptMode : "inherit";
+        taskRoutes[role] = {
+          target: String(entry.target || "").trim().slice(0, 350),
+          promptMode,
+          promptId: promptMode === "inherit" ? "" : String(entry.promptId || "").trim().slice(0, 160),
+          customPrompt: promptMode === "custom" ? String(entry.customPrompt || "").trim().slice(0, 12_000) : "",
+        };
+        counts.routes++;
+      }
+      if (Object.keys(taskRoutes).length) routing.taskRoutes = taskRoutes;
+    }
+    if (Object.keys(routing).length) patch.routing = routing;
+  }
+  if (data.guardrails && typeof data.guardrails === "object" && !Array.isArray(data.guardrails)) {
+    const g = data.guardrails;
+    const guardrails = {};
+    if (["generic", "no-build", "strict-review"].includes(g.activePreset)) guardrails.activePreset = g.activePreset;
+    if (Array.isArray(g.customRules)) {
+      guardrails.customRules = g.customRules.map((item) => String(item || "").trim().slice(0, 2000)).filter(Boolean).slice(0, 40);
+    }
+    if (typeof g.disableNestedSubagents === "boolean") guardrails.disableNestedSubagents = g.disableNestedSubagents;
+    if (Object.keys(guardrails).length) patch.guardrails = guardrails;
+  }
+  if (!Object.keys(patch).length) throw new Error("importInvalidJson");
+  return { patch, counts };
+}
+
+/** 打开脱敏配置导出弹框并尝试触发 JSON 下载。 */
+function openExportDialog() {
+  const json = JSON.stringify(buildExportProfile(snapshot.config), null, 2);
+  try {
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "agent-deck-profile.json";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast(t("exportDownloaded"));
+  } catch {
+    // 宿主限制下载时仍通过弹窗提供完整可复制 JSON
+  }
+  transferDialog.innerHTML = `<div class="update-dialog-head">
+      <h2>${esc(t("exportConfigTitle"))}</h2>
+      <button type="button" class="button ghost icon-only" data-transfer="close" aria-label="${esc(t("close"))}">✕</button>
+    </div>
+    <p class="muted">${esc(t("exportConfigHint"))}</p>
+    <textarea rows="12" readonly data-transfer-json>${esc(json)}</textarea>
+    <div class="form-actions">
+      <button type="button" class="button" data-transfer="copy">${esc(t("copySummary"))}</button>
+      <button type="button" class="button primary" data-transfer="close">${esc(t("close"))}</button>
+    </div>`;
+  if (!transferDialog.open) transferDialog.showModal();
+}
+
+/** 打开脱敏配置导入弹框（支持文件上传或粘贴 JSON，确认前预览条数）。 */
+function openImportDialog() {
+  pendingImportPatch = null;
+  transferDialog.innerHTML = `<div class="update-dialog-head">
+      <h2>${esc(t("importConfigTitle"))}</h2>
+      <button type="button" class="button ghost icon-only" data-transfer="close" aria-label="${esc(t("close"))}">✕</button>
+    </div>
+    <p class="muted">${esc(t("importConfigHint"))}</p>
+    <label class="field"><span>${esc(t("importFileLabel"))}</span><input type="file" accept=".json,application/json" data-transfer-file></label>
+    <label class="field"><span>${esc(t("importPasteLabel"))}</span><textarea rows="9" data-transfer-json placeholder='{"format":"agent-deck-profile",...}'></textarea></label>
+    <div class="import-preview" data-transfer-preview hidden></div>
+    <p class="negative" data-transfer-error role="status" hidden></p>
+    <div class="form-actions">
+      <button type="button" class="button" data-transfer="close">${esc(t("cancel"))}</button>
+      <button type="button" class="button" data-transfer="validate">${esc(t("importPreviewBtn"))}</button>
+      <button type="button" class="button primary" data-transfer="apply" disabled>${esc(t("importApplyBtn"))}</button>
+    </div>`;
+  if (!transferDialog.open) transferDialog.showModal();
+}
+
+transferDialog.addEventListener("change", async (event) => {
+  if (!event.target.matches("[data-transfer-file]")) return;
+  const file = event.target.files?.[0];
+  if (!file) return;
+  const text = await file.text();
+  const field = transferDialog.querySelector("[data-transfer-json]");
+  if (field) field.value = text;
+  pendingImportPatch = null;
+  const applyBtn = transferDialog.querySelector('[data-transfer="apply"]');
+  if (applyBtn) applyBtn.disabled = true;
+});
+
+transferDialog.addEventListener("click", async (event) => {
+  if (event.target === transferDialog) { closeDialog(transferDialog); return; }
+  const btn = event.target.closest("[data-transfer]");
+  if (!btn || btn.disabled) return;
+  const action = btn.dataset.transfer;
+  if (action === "close") { closeDialog(transferDialog); return; }
+  if (action === "copy") {
+    const field = transferDialog.querySelector("[data-transfer-json]");
+    try {
+      await copyText(field?.value || "");
+      toast(t("copied"));
+    } catch {
+      if (field) selectCopyField(field);
+    }
+    return;
+  }
+  if (action === "validate") {
+    const field = transferDialog.querySelector("[data-transfer-json]");
+    const preview = transferDialog.querySelector("[data-transfer-preview]");
+    const err = transferDialog.querySelector("[data-transfer-error]");
+    const applyBtn = transferDialog.querySelector('[data-transfer="apply"]');
+    try {
+      const { patch, counts } = sanitizeImportedProfile(field?.value || "");
+      pendingImportPatch = patch;
+      if (err) err.hidden = true;
+      if (preview) {
+        preview.textContent = t("importSummary", counts.prompts, counts.snippets, counts.profiles, counts.routes);
+        preview.hidden = false;
+      }
+      if (applyBtn) applyBtn.disabled = false;
+    } catch (error) {
+      pendingImportPatch = null;
+      if (preview) preview.hidden = true;
+      if (err) {
+        err.textContent = errorText(error);
+        err.hidden = false;
+      }
+      if (applyBtn) applyBtn.disabled = true;
+    }
+    return;
+  }
+  if (action === "apply" && pendingImportPatch) {
+    const patch = pendingImportPatch;
+    pendingImportPatch = null;
+    closeDialog(transferDialog);
+    await perform("config", async () => {
+      await saveConfig(patch);
+      toast(t("importSuccess"));
+    });
+  }
+});
 
 /** 打开或关闭单个模型的能力与专属提示词编辑器。 */
 function openModelProfile(key) {
@@ -1136,6 +1424,17 @@ async function submitSettings(key, form) {
       runtimes: { codex: { executablePath: fields.executablePath.value.trim(), codexHome: fields.codexHome.value.trim() } },
       providers: { codexPlus: { enabled: fields.officialAccount.checked } },
     };
+  } else if (key === "claude-runtime") {
+    patch = {
+      runtimes: {
+        claude: {
+          executablePath: fields.executablePath.value.trim(),
+          defaultModel: fields.defaultModel.value.trim() || "sonnet",
+          defaultEffort: fields.defaultEffort.value || "high",
+          enabled: fields.enabled.checked,
+        },
+      },
+    };
   } else if (key === "balanced-thresholds") {
     // 两窗口共享剩余百分比阈值；空值、小数和越界值不发送到服务端。
     const values = [fields.ecoRemainingPercent.value, fields.freeRemainingPercent.value];
@@ -1154,7 +1453,23 @@ async function submitSettings(key, form) {
       customRules: lines(fields.customRules.value, 40, 2000), disableNestedSubagents: fields.disableNestedSubagents.checked,
     } };
   } else if (key === "updates") {
-    patch = { ui: { updateMirrorMode: fields.updateMirrorMode.value, customUpdateMirror: fields.customUpdateMirror.value.trim() } };
+    patch = {
+      ui: {
+        updateMirrorMode: fields.updateMirrorMode.value,
+        customUpdateMirror: fields.customUpdateMirror.value.trim(),
+        updateRepo: fields.updateRepo?.value.trim() ?? "",
+      },
+    };
+  } else if (key === "snippet-editor") {
+    const name = fields.name.value.trim();
+    const content = fields.content.value.trim();
+    if (!name) throw new Error("snippetNameRequired");
+    if (!content) throw new Error("snippetContentRequired");
+    const list = snapshot.config.prompts?.snippets ?? [];
+    const snippets = ui.snippetEditor
+      ? list.map((item) => item.id === ui.snippetEditor ? { id: item.id, name, content } : item)
+      : [...list, { name, content }];
+    patch = { prompts: { snippets } };
   } else if (key === "codex-prompts") {
     const cfg = snapshot.config.prompts ?? {};
     const defaultMode = fields.defaultMode?.value === "custom" ? "custom" : "system";
@@ -1188,6 +1503,7 @@ async function submitSettings(key, form) {
         [modelKey]: {
           capabilities: [...(ui.modelProfileCaps ?? [])],
           notes: fields.notes?.value.trim() ?? "",
+          reasoningEffort: fields.reasoningEffort?.value ?? "",
           promptMode,
           promptId: rawPromptId,
           customPrompt,
@@ -1232,7 +1548,9 @@ async function submitSettings(key, form) {
   if (ui.forms.get(key) === draft) ui.forms.delete(key);
   if (key === "magpie") invalidateEnvironment("magpie");
   if (key === "runtime") invalidateEnvironment("codex");
+  if (key === "claude-runtime") invalidateEnvironment("claude");
   if (key === "prompt-editor" && !ui.forms.has(key)) openPromptEditor(null);
+  if (key === "snippet-editor" && !ui.forms.has(key)) openSnippetEditor(null);
   if (key === "model-profile" && !ui.forms.has(key)) openModelProfile("");
   if (key === "provider") {
     ui.probes.delete(ui.provider);

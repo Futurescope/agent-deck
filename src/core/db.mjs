@@ -672,6 +672,20 @@ export class DeckDb {
       ORDER BY runs DESC, input_tokens DESC
     `).all();
 
+    const byTaskRole = this.db.prepare(`
+      SELECT COALESCE(NULLIF(t.task_kind, ''), 'implement') AS task_kind,
+             COALESCE(NULLIF(t.prompt_label, ''), '') AS prompt_label,
+             COUNT(*) AS runs,
+             COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
+             COALESCE(SUM(u.cached_input_tokens), 0) AS cached_input_tokens,
+             COALESCE(SUM(u.output_tokens), 0) AS output_tokens,
+             COALESCE(SUM(u.duration_ms), 0) AS duration_ms
+      FROM usage_ledger u
+      LEFT JOIN tasks t ON t.id = u.task_id
+      GROUP BY task_kind, prompt_label
+      ORDER BY runs DESC, input_tokens DESC
+    `).all();
+
     const recent = this.db.prepare(`
       SELECT u.*, t.title AS task_title
       FROM usage_ledger u
@@ -718,6 +732,20 @@ export class DeckDb {
         secondaryQuotaDelta: r.secondary_quota_delta == null ? null : Number(r.secondary_quota_delta),
         durationMs: Number(r.duration_ms || 0),
       })),
+      byTaskRole: byTaskRole.map((r) => {
+        const runs = Number(r.runs || 0);
+        const durationMs = Number(r.duration_ms || 0);
+        return {
+          taskKind: r.task_kind,
+          promptLabel: r.prompt_label || "",
+          runs,
+          inputTokens: Number(r.input_tokens || 0),
+          cachedInputTokens: Number(r.cached_input_tokens || 0),
+          outputTokens: Number(r.output_tokens || 0),
+          durationMs,
+          avgDurationMs: runs > 0 ? Math.round(durationMs / runs) : 0,
+        };
+      }),
       recent: recent.map((r) => ({
         id: r.id,
         taskId: r.task_id,

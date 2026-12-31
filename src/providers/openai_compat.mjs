@@ -1,6 +1,5 @@
-import fs from "node:fs/promises";
-import path from "node:path";
-import { detectCodexRuntime, findCliOnPath, resolveCodexHome } from "./codex_plus.mjs";
+import { detectClaudeRuntime } from "../adapters/claude_adapter.mjs";
+import { detectCodexRuntime, resolveCodexHome } from "./codex_plus.mjs";
 import { discoverMagpieModels, gatewayUrl } from "./magpie_gateway.mjs";
 import { diagnoseCodexQuota } from "../core/telemetry.mjs";
 
@@ -39,11 +38,7 @@ export async function testOpenAICompatProvider(provider) {
 
 /** 并行扫描本机执行器与启用的供应商，结果仅包含公开环境信息。 */
 export async function detectAllProviders(config) {
-  const claudePath = config.runtimes?.claude?.executablePath;
-  const claude = claudePath
-    ? fs.stat(claudePath).then((stat) => stat.isFile() ? [path.resolve(claudePath)] : [], () => [])
-    : findCliOnPath("claude");
-  const [codex, magpie, custom, claudeEntries, quota] = await Promise.all([
+  const [codex, magpie, custom, claude, quota] = await Promise.all([
     detectCodexRuntime(config),
     discoverMagpieModels(config.providers?.magpie, resolveCodexHome(config)),
     Promise.all((config.providers?.custom ?? []).filter((provider) => provider.enabled !== false)
@@ -51,7 +46,7 @@ export async function detectAllProviders(config) {
         id: provider.id, name: provider.name, isFree: provider.isFree === true,
         ...await testOpenAICompatProvider(provider),
       }))),
-    claude,
+    detectClaudeRuntime(config),
     diagnoseCodexQuota(config),
   ]);
   const officialEnabled = config.providers?.codexPlus?.enabled !== false;
@@ -64,5 +59,5 @@ export async function detectAllProviders(config) {
     officialEnabled, codexHomeSource: codex.codexHomeSource, authStatus: codex.authStatus, ...quota,
     readyForOfficialAccount: !issueCode, issueCode,
   };
-  return { codex, magpie, custom, claude: { available: claudeEntries.length > 0, executablePath: claudeEntries[0] || "" } };
+  return { codex, magpie, custom, claude };
 }

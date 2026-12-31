@@ -15,14 +15,34 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { setImmediate as yieldToIO, setTimeout as delay } from "node:timers/promises";
 import { extractTarGz } from "./tar_bundle.mjs";
 
-const DEFAULT_RELEASES_URL = "https://github.com/BigBlueBaby/agent-deck/releases.atom";
-const RELEASES_API = "https://api.github.com/repos/BigBlueBaby/agent-deck/releases";
-const FALLBACK_RELEASES_URL = `${RELEASES_API}/latest`;
-const DEFAULT_RELEASE_PAGE = "https://github.com/BigBlueBaby/agent-deck/releases";
+export const DEFAULT_UPDATE_REPO = "Futurescope/agent-deck";
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const DEFAULT_RELEASES_URL = `https://github.com/${DEFAULT_UPDATE_REPO}/releases.atom`;
 const UPDATE_TTL_MS = 6 * 3_600_000;
 const MAX_NOTES_CHARS = 8_000;
 const MAX_BUNDLE_BYTES = 25 * 1024 * 1024;
 const VERSION_PATTERN = /^v?\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/i;
+
+/** 校验并归一化 GitHub 仓库标识（owner/repo），留空返回空串。 */
+export function normalizeUpdateRepo(raw) {
+  const input = typeof raw === "string" ? raw.trim() : "";
+  if (!input || input.length > 120 || !REPO_PATTERN.test(input)) return "";
+  if (input.split("/").some((part) => !part || part === "." || part === "..")) return "";
+  return input;
+}
+
+/** 按指定仓库生成 Atom / API / Release 页面地址。 */
+export function repoUrls(repo) {
+  const slug = normalizeUpdateRepo(repo) || DEFAULT_UPDATE_REPO;
+  const releasesApi = `https://api.github.com/repos/${slug}/releases`;
+  return {
+    repo: slug,
+    releasesUrl: `https://github.com/${slug}/releases.atom`,
+    releasesApi,
+    fallbackUrl: `${releasesApi}/latest`,
+    releasePage: `https://github.com/${slug}/releases`,
+  };
+}
 const RELEASE_ENTRIES = new Set([
   // 同时识别新旧英文/中文文档路径，使旧中文副本进入备份和废弃文件清理流程。
   "plugin.json", "mcp_config.json", "package.json", "LICENSE", "README.md", "README.en.md", "README.zh-CN.md", "CHANGELOG.md",
@@ -72,10 +92,11 @@ export function buildCandidateUrls(targetUrl, { mirrorMode = "auto", customMirro
   return mirrorMode === "mirror" ? [...preferred, ...defaults, direct] : [...preferred, direct, ...defaults];
 }
 
-/** 从 Release tag 生成固定官方仓库的资产地址，避免镜像元数据改写下载锚点。 */
-function releaseAssets(version, tag = `v${version}`) {
+/** 从 Release tag 生成目标仓库的资产地址，避免镜像元数据改写下载锚点。 */
+function releaseAssets(version, tag = `v${version}`, repo = DEFAULT_UPDATE_REPO) {
   const assetName = `agent-deck-v${version}.tar.gz`;
-  const base = `${DEFAULT_RELEASE_PAGE}/download/${encodeURIComponent(tag)}`;
+  const { releasePage } = repoUrls(repo);
+  const base = `${releasePage}/download/${encodeURIComponent(tag)}`;
   return { assetName, downloadUrl: `${base}/${encodeURIComponent(assetName)}`, checksumUrl: `${base}/SHA256SUMS.txt` };
 }
 
@@ -178,8 +199,8 @@ async function requestBytes({ source, url }, { headers, maxBytes, redirects = fa
 }
 
 /** 识别 Atom 和 JSON，代理的错误页面与无效版本交由下一个来源处理。 */
-async function requestRelease(candidate, currentVersion) {
-  const headers = githubApiHeaders(currentVersion, candidate.url === FALLBACK_RELEASES_URL);
+async function requestRelease(candidate, currentVersion, fallbackUrl = repoUrls().fallbackUrl) {
+  const headers = githubApiHeaders(currentVersion, candidate.url === fallbackUrl);
   const buffer = await requestBytes(candidate, { headers, maxBytes: 2 * 1024 * 1024, redirects: candidate.source !== "direct" });
   const body = buffer.toString("utf8").trim();
   const data = body.startsWith("<") ? parseAtom(body) : JSON.parse(body);
@@ -217,7 +238,7 @@ export function compareVersions(a, b) {
   return va.pre > vb.pre ? 1 : -1;
 }
 
-function emptyStatus(currentVersion, error = "") {
+function emptyStatus(currentVersion, error = "", repo = DEFAULT_UPDATE_REPO) {
   return {
     currentVersion,
     latestVersion: "",
@@ -225,7 +246,7 @@ function emptyStatus(currentVersion, error = "") {
     releaseName: "",
     releaseNotes: "",
     publishedAt: "",
-    releaseUrl: DEFAULT_RELEASE_PAGE,
+    releaseUrl: repoUrls(repo).releasePage,
     assetName: "",
     downloadUrl: "",
     checksumUrl: "",
@@ -236,9 +257,11 @@ function emptyStatus(currentVersion, error = "") {
 }
 
 /** 同步读取最近一次已缓存的更新检查结果（零网络阻塞，供 snapshot() 秒级返回）。 */
-export function getCachedUpdateStatus(currentVersion, releasesUrl = process.env.AGENT_DECK_RELEASES_URL || DEFAULT_RELEASES_URL) {
-  const entry = cache.get(releasesUrl);
-  if (!entry?.value) return emptyStatus(currentVersion);
+export function getCachedUpdateStatus(currentVersion, releasesUrl, repo) {
+  const urls = repoUrls(repo);
+  const resolvedUrl = releasesUrl || process.env.AGENT_DECK_RELEASES_URL || urls.releasesUrl;
+  const entry = cache.get(resolvedUrl);
+  if (!entry?.value) return emptyStatus(currentVersion, "", urls.repo);
   const latest = entry.value.latestVersion;
   return {
     ...entry.value,
@@ -251,18 +274,23 @@ export function getCachedUpdateStatus(currentVersion, releasesUrl = process.env.
 export async function checkForUpdates({
   currentVersion,
   force = false,
-  releasesUrl = process.env.AGENT_DECK_RELEASES_URL || DEFAULT_RELEASES_URL,
+  repo,
+  releasesUrl,
   mirrorMode,
   customMirror,
-  mirrors = releasesUrl === DEFAULT_RELEASES_URL ? DEFAULT_MIRRORS : [],
+  mirrors,
 } = {}) {
+  const urls = repoUrls(repo);
+  const targetUrl = releasesUrl || process.env.AGENT_DECK_RELEASES_URL || urls.releasesUrl;
+  const isDefaultSource = targetUrl === urls.releasesUrl;
+  const resolvedMirrors = mirrors ?? (isDefaultSource ? DEFAULT_MIRRORS : []);
   const now = Date.now();
-  const cached = cache.get(releasesUrl);
+  const cached = cache.get(targetUrl);
   if (!force && cached && now < cached.expiresAt) {
-    return getCachedUpdateStatus(currentVersion, releasesUrl);
+    return getCachedUpdateStatus(currentVersion, targetUrl, urls.repo);
   }
-  const candidates = buildCandidateUrls(releasesUrl, { mirrorMode, customMirror, mirrors });
-  if (releasesUrl === DEFAULT_RELEASES_URL) candidates.push({ source: "direct", url: FALLBACK_RELEASES_URL });
+  const candidates = buildCandidateUrls(targetUrl, { mirrorMode, customMirror, mirrors: resolvedMirrors });
+  if (isDefaultSource) candidates.push({ source: "direct", url: urls.fallbackUrl });
   const flightKey = JSON.stringify(candidates);
   if (inFlight.has(flightKey)) {
     const value = await inFlight.get(flightKey);
@@ -274,7 +302,7 @@ export async function checkForUpdates({
     let rateLimited = false;
     for (const candidate of candidates) {
       try {
-        const data = await requestRelease(candidate, currentVersion);
+        const data = await requestRelease(candidate, currentVersion, urls.fallbackUrl);
         const latestVersion = data.tag_name.replace(/^v/i, "");
         const value = {
           currentVersion,
@@ -283,20 +311,20 @@ export async function checkForUpdates({
           releaseName: String(data.name || `AgentDeck v${latestVersion}`).slice(0, 200),
           releaseNotes: String(data.body || "").slice(0, MAX_NOTES_CHARS),
           publishedAt: String(data.published_at || ""),
-          releaseUrl: `${DEFAULT_RELEASE_PAGE}/tag/${encodeURIComponent(data.tag_name)}`,
-          ...releaseAssets(latestVersion, data.tag_name),
+          releaseUrl: `${urls.releasePage}/tag/${encodeURIComponent(data.tag_name)}`,
+          ...releaseAssets(latestVersion, data.tag_name, urls.repo),
           viaSource: candidate.source,
           checkedAt,
           error: "",
         };
-        cache.set(releasesUrl, { value, expiresAt: Date.now() + UPDATE_TTL_MS });
+        cache.set(targetUrl, { value, expiresAt: Date.now() + UPDATE_TTL_MS });
         return value;
       } catch (error) {
         rateLimited ||= [403, 429].includes(error.status);
       }
     }
     return {
-      ...getCachedUpdateStatus(currentVersion, releasesUrl), checkedAt,
+      ...getCachedUpdateStatus(currentVersion, targetUrl, urls.repo), checkedAt,
       error: rateLimited ? "updateCheckRateLimited" : "updateCheckFailed",
     };
   })();
@@ -320,11 +348,11 @@ function manifestDigest(bytes, assetName) {
 }
 
 /** 直接读取 GitHub 的已上传资产摘要，给镜像返回的校验清单提供独立信任来源。 */
-async function officialAssetDigest(downloadUrl, assetName, version) {
+async function officialAssetDigest(downloadUrl, assetName, version, repo = DEFAULT_UPDATE_REPO) {
   const url = new URL(downloadUrl);
   const tag = decodeURIComponent(url.pathname.split("/").at(-2) || "");
-  if (downloadUrl !== releaseAssets(version, tag).downloadUrl || tag.replace(/^v/i, "") !== version) return null;
-  const apiUrl = `${RELEASES_API}/tags/${encodeURIComponent(tag)}`;
+  if (downloadUrl !== releaseAssets(version, tag, repo).downloadUrl || tag.replace(/^v/i, "") !== version) return null;
+  const apiUrl = `${repoUrls(repo).releasesApi}/tags/${encodeURIComponent(tag)}`;
   try {
     const bytes = await requestBytes({ source: "direct", url: apiUrl }, {
       headers: githubApiHeaders(version, true), maxBytes: 2 * 1024 * 1024,
@@ -352,7 +380,7 @@ async function expectedDigest(downloadUrl, checksumUrl, assetName, version, opti
     assetMissing = error.status === 404 || error.message === "updateAssetNotAvailable";
   }
   if (candidates.length > 1) {
-    const trusted = await officialAssetDigest(downloadUrl, assetName, version);
+    const trusted = await officialAssetDigest(downloadUrl, assetName, version, options.repo);
     if (trusted) {
       for (const candidate of candidates.filter(({ source }) => source !== "direct")) {
         try {
@@ -576,7 +604,7 @@ export function installUpdate(options) {
         throw new Error("updateNoTarget");
       }
       if (!downloadUrl || !checksumUrl) throw new Error("updateAssetNotAvailable");
-      const assetName = releaseAssets(targetVersion).assetName;
+      const assetName = releaseAssets(targetVersion, `v${targetVersion}`, options.repo).assetName;
       const expected = await expectedDigest(downloadUrl, checksumUrl, assetName, targetVersion, options);
       const { bytes, viaSource, sha256Short } = await downloadVerified(downloadUrl, expected, options, report);
 

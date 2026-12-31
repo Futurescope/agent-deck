@@ -22,6 +22,8 @@ export function setupView(ctx) {
   const config = snapshot.config;
   return `<section class="global-view">
     <header class="view-header"><h1>${esc(t("setup"))}</h1><div class="header-actions">
+      ${button("export-config", t("exportConfig"), { disabled: !config || busy("config") })}
+      ${button("import-config", t("importConfig"), { disabled: !config || busy("config") })}
       ${button("scan", t(busy("scan") ? "scanning" : "scan"), { symbol: "bolt", kind: "primary", disabled: !config || busy("scan") || busy("config") })}
     </div></header>
     <div class="view-scroll global-scroll" data-scroll-key="setup">
@@ -109,9 +111,21 @@ function runtimes(ctx) {
       ${field(ctx, "runtime", "codexHome", "CODEX_HOME", config.codexHome, { max: 4096, placeholder: t("autoPath") })}
       <div class="form-actions split">${field(ctx, "runtime", "officialAccount", t("officialAccount"), snapshot.config.providers?.codexPlus?.enabled !== false, { type: "checkbox" })}${saveButton(ctx)}</div>
     </form>
-    <div class="runtime-heading claude"><h3>Claude Code CLI</h3>${status(claude)}</div>
-    <p class="muted">${esc(t("phase2"))}</p>
-    ${claude?.executablePath ? facts([[t("exePath"), code(claude.executablePath)]]) : ""}
+    <div class="runtime-heading claude"><h3 tabindex="0" data-tip="${esc(t("claudeHelp"))}">Claude Code CLI</h3>${status(claude)}</div>
+    ${claude ? facts([
+      [t("version"), code(claude.version)],
+      [t("exePath"), code(claude.executablePath)],
+    ]) : ""}
+    <form class="settings-form claude-form" data-form="claude-runtime">
+      ${field(ctx, "claude-runtime", "executablePath", t("exePath"), snapshot.config.runtimes?.claude?.executablePath, { max: 4096, placeholder: t("autoPath") })}
+      <div class="form-grid">
+        ${field(ctx, "claude-runtime", "defaultModel", t("claudeDefaultModel"), snapshot.config.runtimes?.claude?.defaultModel || "sonnet", { max: 120, placeholder: "sonnet" })}
+        ${field(ctx, "claude-runtime", "defaultEffort", t("claudeDefaultEffort"), snapshot.config.runtimes?.claude?.defaultEffort || "high", {
+          choices: [["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]],
+        })}
+      </div>
+      <div class="form-actions split">${field(ctx, "claude-runtime", "enabled", t("claudeEnable"), snapshot.config.runtimes?.claude?.enabled === true, { type: "checkbox" })}${saveButton(ctx)}</div>
+    </form>
   </section>`;
 }
 
@@ -293,6 +307,9 @@ function updatesCard(ctx) {
           type: "url", max: 512, placeholder: t("customUpdateMirrorPlaceholder"),
         })}
       </div>
+      ${field(ctx, "updates", "updateRepo", t("updateRepo"), uiConfig.updateRepo, {
+        max: 120, placeholder: t("updateRepoPlaceholder"),
+      })}
       <div class="form-actions">${saveButton(ctx)}</div>
     </form>
     ${upd.error ? `<p class="probe-result negative" role="status">${esc(t(upd.error))}</p>` : ""}
@@ -328,12 +345,18 @@ function collectAvailableModels(snapshot, t) {
     if (prov.enabled === false) continue;
     for (const model of prov.models ?? []) add(prov.id, model, prov.defaultEffort ? [prov.defaultEffort] : []);
   }
-  for (const key of Object.keys(snapshot.config?.modelProfiles ?? {})) {
-    if (byKey.has(key)) continue;
+  for (const [key, profile] of Object.entries(snapshot.config?.modelProfiles ?? {})) {
+    const existing = byKey.get(key);
+    if (existing) {
+      if (profile?.reasoningEffort && !existing.efforts.includes(profile.reasoningEffort)) {
+        existing.efforts = [profile.reasoningEffort, ...existing.efforts];
+      }
+      continue;
+    }
     const colon = key.indexOf(":");
     const provider = colon > 0 ? key.slice(0, colon) : "";
     const model = colon > 0 ? key.slice(colon + 1) : key;
-    add(provider || "codex-plus", model);
+    add(provider || "codex-plus", model, profile?.reasoningEffort ? [profile.reasoningEffort] : []);
   }
   const groups = new Map();
   for (const item of byKey.values()) {
@@ -450,7 +473,55 @@ function codexPromptsCard(ctx) {
       ${editorHtml}
       ${libraryRows || (ui.promptEditor == null ? `<p class="muted">${esc(t("promptEmptyLibrary"))}</p>` : "")}
     </div>
+    ${promptSnippetsSection(ctx)}
   </section>`;
+}
+
+/** 复用片段与模板变量折叠区（支持一键复制变量占位符与片段增删改）。 */
+function promptSnippetsSection(ctx) {
+  const { t, ui, snapshot, busy } = ctx;
+  const snippets = snapshot.config?.prompts?.snippets ?? [];
+  const vars = snapshot.promptTemplateVars ?? ["taskTitle", "taskKind", "tier", "sandbox", "repoName", "allowedPaths", "acceptanceCriteria"];
+  const chips = [
+    ...vars.map((name) => `{{${name}}}`),
+    "{{snippet:名称}}",
+  ].map((token) => `<button type="button" class="var-chip" data-action="copy-var" data-id="${esc(token)}">${esc(token)}</button>`).join("");
+
+  const editingSnippet = ui.snippetEditor
+    ? snippets.find((item) => item.id === ui.snippetEditor)
+    : null;
+  const editorHtml = ui.snippetEditor == null ? "" : `<form class="prompt-editor settings-form" data-form="snippet-editor">
+    <h3>${esc(t(editingSnippet ? "editSnippet" : "addSnippet"))}</h3>
+    ${field(ctx, "snippet-editor", "name", t("snippetName"), editingSnippet?.name, { max: 60, required: true, placeholder: t("snippetNamePlaceholder") })}
+    ${field(ctx, "snippet-editor", "content", t("snippetContent"), editingSnippet?.content, { rows: 3, max: 4000, required: true })}
+    <div class="form-actions">
+      ${button("close-snippet", t("cancel"), { disabled: busy("config") })}
+      ${saveButton(ctx)}
+    </div>
+  </form>`;
+
+  const rows = snippets.map((item) => {
+    const token = `{{snippet:${item.name}}}`;
+    return `<div class="prompt-item">
+      <div class="prompt-item-meta">
+        <strong>${esc(item.name)}</strong>
+        <small>${esc(token)} · ${esc(item.content.replace(/\s+/g, " ").slice(0, 56))}</small>
+      </div>
+      <div class="form-actions">
+        ${button("edit-snippet", t("edit"), { id: item.id, disabled: busy("config") })}
+        ${button("delete-snippet", t("remove"), { id: item.id, kind: "danger", disabled: busy("config") })}
+      </div>
+    </div>`;
+  }).join("");
+
+  const body = `<div class="snippet-panel">
+    <small class="muted">${esc(t("promptVarsHint"))}</small>
+    <div class="var-chips">${chips}</div>
+    <div class="sub-section-head"><h3>${esc(t("promptSnippetsTitle"))}</h3>${button("add-snippet", t("addSnippet"), { symbol: "plus", disabled: busy("config") })}</div>
+    ${editorHtml}
+    <div class="snippet-list">${rows || (ui.snippetEditor == null ? `<p class="muted">${esc(t("snippetEmpty"))}</p>` : "")}</div>
+  </div>`;
+  return disclosure("prompts:snippets", `<span>${esc(t("promptSnippetsTitle"))}</span><small class="count">${snippets.length}</small>`, body, "custom-rules-fold", snippets.length > 0 || ui.snippetEditor != null);
 }
 
 /** 模型能力标签与专属提示词画像卡片。 */
@@ -509,6 +580,18 @@ function modelProfilesCard(ctx) {
         </div>
       </div>
       ${field(ctx, "model-profile", "notes", t("modelNotesLabel"), entry.notes, { max: 300, placeholder: t("modelNotesPlaceholder") })}
+      ${field(ctx, "model-profile", "reasoningEffort", t("modelEffortLabel"), entry.reasoningEffort ?? "", {
+        choices: [
+          ["", t("effortInherit")],
+          ["none", "none"],
+          ["minimal", "minimal"],
+          ["low", "low"],
+          ["medium", "medium"],
+          ["high", "high"],
+          ["xhigh", "xhigh"],
+          ["max", "max"],
+        ],
+      })}
       ${field(ctx, "model-profile", "promptMode", t("modelPromptLabel"), promptMode, { choices: promptModeChoices, rerender: true })}
       ${promptMode === "system"
         ? field(ctx, "model-profile", "promptId", t("promptPresetSelect"), promptId, { choices: systemChoices })
@@ -536,7 +619,7 @@ function modelProfilesCard(ctx) {
       <div class="profile-item-meta">
         <strong>${esc(displayModel)}</strong>
         ${displayChannel ? `<small>${esc(displayChannel)}${profile.notes ? ` · ${esc(profile.notes)}` : ""}</small>` : profile.notes ? `<small>${esc(profile.notes)}</small>` : ""}
-        <div class="cap-badges">${capBadges}${promptTag ? `<span class="badge state-running">${esc(promptTag)}</span>` : ""}</div>
+        <div class="cap-badges">${profile.reasoningEffort ? `<span class="badge success-badge">${esc(profile.reasoningEffort)}</span>` : ""}${capBadges}${promptTag ? `<span class="badge state-running">${esc(promptTag)}</span>` : ""}</div>
       </div>
       <div class="form-actions">
         ${button("edit-model-profile", t("edit"), { id: key, disabled: busy("config") })}

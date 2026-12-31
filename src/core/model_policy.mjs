@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readCodexPlusModels, resolveCodexHome } from "../providers/codex_plus.mjs";
+import { getClaudeModels } from "../adapters/claude_adapter.mjs";
 import { consumesCodexPlus, discoverMagpieModels } from "../providers/magpie_gateway.mjs";
 import { testOpenAICompatProvider } from "../providers/openai_compat.mjs";
 
@@ -125,6 +126,11 @@ function eligibleModels(inventory, config) {
     for (const row of inventory.codex?.models ?? inventory.codexPlus?.models ?? []) {
       if (row.visibility === "hide") continue;
       models.push({ provider: "codex-plus", model: row.slug, efforts: row.efforts, isFreeChannel: false, consumesCodexPlus: true });
+    }
+  }
+  if (config.runtimes?.claude?.enabled === true) {
+    for (const row of getClaudeModels(config)) {
+      models.push({ provider: "claude-cli", model: row.slug, efforts: row.efforts, isFreeChannel: false, consumesCodexPlus: false });
     }
   }
   const magpie = config.providers?.magpie;

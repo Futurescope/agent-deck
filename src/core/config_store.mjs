@@ -13,11 +13,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { normalizePresetId } from "../guardrails/presets.mjs";
 import { isValidCapability, normalizePromptId } from "../prompts/presets.mjs";
-import { normalizeMirrorPrefix } from "./updater.mjs";
+import { normalizeMirrorPrefix, normalizeUpdateRepo } from "./updater.mjs";
 
 const CONFIG_FILENAME = "config.json";
 const UPDATE_MIRROR_MODES = new Set(["auto", "direct", "mirror"]);
 const PROMPT_MODES = new Set(["inherit", "system", "custom"]);
+const EFFORT_VALUES = new Set(["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const TASK_ROUTE_KEYS = ["implement", "review", "debug", "mechanical"];
 
 /** 归一化任务分工路由配置，确保四个标准角色键结构稳定。 */
@@ -66,12 +67,33 @@ export function normalizePromptsConfig(raw = {}) {
       });
     }
   }
+  const seenSnippets = new Set();
+  const snippets = [];
+  if (Array.isArray(src.snippets)) {
+    for (let index = 0; index < src.snippets.length && snippets.length < 30; index++) {
+      const item = src.snippets[index];
+      if (!item || typeof item !== "object") continue;
+      const name = String(item.name || "").trim().slice(0, 60);
+      const content = String(item.content || "").trim().slice(0, 4_000);
+      if (!name || !content) continue;
+      let id = String(item.id || "").trim().slice(0, 120);
+      if (!id || seenSnippets.has(id)) {
+        let suffix = index;
+        do {
+          id = `snip_${Date.now().toString(36)}_${suffix++}`;
+        } while (seenSnippets.has(id));
+      }
+      seenSnippets.add(id);
+      snippets.push({ id, name, content });
+    }
+  }
   return {
     defaultMode,
     defaultPresetId: normalizePromptId(src.defaultPresetId),
     defaultCustomPromptId: String(src.defaultCustomPromptId || "").trim().slice(0, 160),
     defaultCustomText: String(src.defaultCustomText || "").trim().slice(0, 12_000),
     customPrompts,
+    snippets,
   };
 }
 
@@ -87,11 +109,13 @@ export function normalizeModelProfiles(raw = {}) {
       ? [...new Set(value.capabilities.map((cap) => String(cap || "").trim()).filter(isValidCapability))]
       : [];
     const notes = String(value.notes || "").trim().slice(0, 300);
+    const rawEffort = String(value.reasoningEffort || "").trim().toLowerCase();
+    const reasoningEffort = EFFORT_VALUES.has(rawEffort) ? rawEffort : "";
     const promptMode = PROMPT_MODES.has(value.promptMode) ? value.promptMode : "inherit";
     const promptId = promptMode === "inherit" ? "" : String(value.promptId || "").trim().slice(0, 160);
     const customPrompt = promptMode === "custom" ? String(value.customPrompt || "").trim().slice(0, 12_000) : "";
-    if (!capabilities.length && !notes && promptMode === "inherit") continue;
-    out[cleanKey] = { capabilities, notes, promptMode, promptId, customPrompt };
+    if (!capabilities.length && !notes && !reasoningEffort && promptMode === "inherit") continue;
+    out[cleanKey] = { capabilities, notes, reasoningEffort, promptMode, promptId, customPrompt };
   }
   return out;
 }
@@ -125,6 +149,7 @@ export function buildDefaultConfig() {
       dismissedUpdateVersion: "",
       updateMirrorMode: "auto", // 智能切换、仅直连、优先镜像
       customUpdateMirror: "",   // 可选镜像前缀，留空使用内置通道
+      updateRepo: "",           // 留空使用默认 Futurescope/agent-deck
       pollRunningMs: 3000,
       pollIdleMs: 15000,
     },
@@ -156,7 +181,9 @@ export function buildDefaultConfig() {
       },
       claude: {
         enabled: false,
-        executablePath: "", // 预留 Phase 2 Claude Code CLI 适配器
+        executablePath: "", // 留空自动探测 PATH / npm global
+        defaultModel: "sonnet",
+        defaultEffort: "high",
       },
     },
     providers: {
@@ -239,6 +266,7 @@ export function loadConfig(dataDir) {
     merged.guardrails.activePreset = normalizePresetId(merged.guardrails?.activePreset);
     merged.ui.updateMirrorMode = UPDATE_MIRROR_MODES.has(merged.ui.updateMirrorMode) ? merged.ui.updateMirrorMode : "auto";
     merged.ui.customUpdateMirror = normalizeMirrorPrefix(merged.ui.customUpdateMirror);
+    merged.ui.updateRepo = normalizeUpdateRepo(merged.ui.updateRepo);
     return merged;
   } catch {
     return defaults;
@@ -291,6 +319,9 @@ export function saveConfig(dataDir, patch = {}) {
   const mirror = next.ui.customUpdateMirror;
   next.ui.customUpdateMirror = normalizeMirrorPrefix(mirror);
   if (typeof mirror !== "string" || (mirror.trim() && !next.ui.customUpdateMirror)) throw new Error("updateMirrorInvalid");
+  const repo = next.ui.updateRepo;
+  next.ui.updateRepo = normalizeUpdateRepo(repo);
+  if (typeof repo !== "string" || (repo.trim() && !next.ui.updateRepo)) throw new Error("updateRepoInvalid");
   if (!["burst", "balanced", "free_only"].includes(next.routing.quotaMode)) {
     next.routing.quotaMode = "balanced";
   }

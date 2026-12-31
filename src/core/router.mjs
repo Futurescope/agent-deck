@@ -12,6 +12,7 @@ const knownEfforts = new Set(["none", "minimal", "low", "medium", "high", "xhigh
 /** 将历史 provider 别名转换为稳定 ID。 */
 export function normalizeProvider(provider) {
   if (["plus", "codexPlus", "codex", "openai"].includes(provider)) return "codex-plus";
+  if (["claude", "claude-code", "claude-cli"].includes(provider)) return "claude-cli";
   return provider === "auto" ? "" : provider || "";
 }
 
@@ -73,6 +74,15 @@ function resolveProvider(config, policy, provider, model, candidate) {
     if (eligible.some((entry) => entry.provider === provider) && !matching) throw new Error("模型不在可用 Codex 清单中");
     return { providerConfig: providers.codexPlus ?? {}, isFreeChannel: false, efforts: matching?.efforts };
   }
+  if (provider === "claude-cli") {
+    const claudeCfg = config.runtimes?.claude ?? {};
+    if (claudeCfg.enabled !== true) throw new Error("Claude Code CLI 尚未启用，请在执行器设置中开启");
+    return {
+      providerConfig: claudeCfg,
+      isFreeChannel: false,
+      efforts: matching?.efforts ?? ["low", "medium", "high", "xhigh", "max"],
+    };
+  }
   if (provider === "magpie") {
     const providerConfig = providers.magpie;
     if (!providerConfig || providerConfig.enabled === false) throw new Error("Magpie 已停用");
@@ -101,7 +111,7 @@ function parseTargetSpec(raw, eligible = []) {
   if (!match) return null;
   const [, rawModel, effort = ""] = match;
   const colon = rawModel.indexOf(":");
-  const knownProviders = new Set(["codex-plus", "magpie", ...eligible.map((item) => item.provider)]);
+  const knownProviders = new Set(["codex-plus", "claude-cli", "magpie", ...eligible.map((item) => item.provider)]);
   const separator = colon > 0 && knownProviders.has(rawModel.slice(0, colon)) ? colon : -1;
   return {
     provider: separator > 0 ? rawModel.slice(0, separator) : "",
@@ -162,7 +172,7 @@ function matchModelByCapability(taskKind, { config, policy, mode, slots }) {
     ranked.push({
       provider: entry.provider,
       model: entry.model,
-      reasoningEffort: slotMatch?.reasoningEffort || resolved.providerConfig.defaultEffort
+      reasoningEffort: profile.reasoningEffort || slotMatch?.reasoningEffort || resolved.providerConfig.defaultEffort
         || (resolved.efforts?.includes("high") ? "high" : resolved.efforts?.[0])
         || (entry.provider === "codex-plus" ? "high" : ""),
       isFreeChannel: resolved.isFreeChannel,
@@ -263,7 +273,8 @@ export function resolveRoutingDecision(params, { config, quota, policy = buildFa
   const { providerConfig, isFreeChannel, efforts } = resolveProvider(config, policy, provider, model, candidate);
   if (mode === "free_only" && !isFreeChannel) throw new Error("仅免费模式禁止使用可能消耗付费额度的模型");
   const explicitEffort = params.reasoningEffort === "auto" ? null : params.reasoningEffort;
-  const defaultEffort = routeEffort || (candidate?.model === model ? candidate.reasoningEffort : null) ||
+  const profileEffort = getModelProfile(config, provider, model)?.reasoningEffort || "";
+  const defaultEffort = profileEffort || routeEffort || (candidate?.model === model ? candidate.reasoningEffort : null) ||
     providerConfig.defaultEffort || (efforts?.includes("high") ? "high" : efforts?.[0]) ||
     (provider === "codex-plus" ? "high" : "");
   let reasoningEffort = explicitEffort ?? defaultEffort;
@@ -278,20 +289,21 @@ export function resolveRoutingDecision(params, { config, quota, policy = buildFa
     provider,
     model,
     taskKind,
+    task: params,
     explicitPromptMode: params.promptMode,
     explicitPromptId: params.promptId,
     explicitCustomPrompt: params.customPrompt,
   });
   // 4. 只向执行器交付 providerConfig 和 promptContent，外部状态使用其余公开字段。
-  const defaultProfile = provider === "codex-plus" ? "plus-high" : provider === "magpie" ? "magpie-fast" : provider;
+  const defaultProfile = provider === "codex-plus" ? "plus-high" : provider === "claude-cli" ? "claude-cli" : provider === "magpie" ? "magpie-fast" : provider;
   const autoRationale = routeNote || `${why}${routeFallbackNote ? ` · ${routeFallbackNote}` : ""}${candidate?.reason === "用户锁定" ? " · 用户锁定" : ""} · ${slotName}`;
   return {
-    adapter: "codex", provider, providerConfig,
+    adapter: provider === "claude-cli" ? "claude" : "codex", provider, providerConfig,
     profile: requestedProfile !== "auto" ? requestedProfile : candidate?.profile || defaultProfile,
     slot: routeNote ? null : slotName, model, reasoningEffort, taskKind, isFreeChannel,
     promptMode: prompt.mode, promptId: prompt.promptId, promptLabel: prompt.label,
     promptSource: prompt.source, promptContent: prompt.content,
-    channelKind: provider === "codex-plus" ? "codex-official" : provider === "magpie"
+    channelKind: provider === "codex-plus" ? "codex-official" : provider === "claude-cli" ? "claude-cli" : provider === "magpie"
       ? isFreeChannel ? "magpie-free" : "magpie-paid" : isFreeChannel ? "custom-free" : "custom-api",
     routingReason: explicit ? "使用显式路由参数" : autoRationale,
   };

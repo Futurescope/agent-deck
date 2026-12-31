@@ -1,6 +1,6 @@
 # AgentDeck Multi-Agent Routing Rule
 
-AgentDeck enables Antigravity to act as the lead architect & reviewer while delegating coding, refactoring, independent cross-model reviews, deep debugging, and batch tasks to external worker runtimes (Codex CLI, Magpie gateway models, or any configured OpenAI-compatible provider) with SQLite audit logs, visual Diff review, single-file rollback, and Parallax dynamic model routing.
+AgentDeck enables Antigravity to act as the lead architect & reviewer while delegating coding, refactoring, independent cross-model reviews, deep debugging, and batch tasks to external worker runtimes (Codex CLI, Claude Code CLI, Magpie gateway models, or any configured OpenAI-compatible provider) with custom prompts, task-role routing, SQLite audit logs, visual Diff review, single-file rollback, and Parallax dynamic model routing.
 
 > **Plugin-Scoped Global Rule**: This rule loads automatically whenever the `AgentDeck` plugin is enabled and turns off cleanly when disabled — no manual edits to `~/.gemini/config/rules/` required. If a user prefers **manual/on-demand invocation only**, respect their preference and only call `deck_dispatch` when they explicitly mention AgentDeck.
 
@@ -19,6 +19,7 @@ Trigger `deck_dispatch` whenever **ANY** of the following applies (do NOT wait f
 - **Cross-model review & second-brain audit (`taskKind="review"`, `sandbox="read-only"`)**:
   - Any multi-file audit, security/permission check, or migration/pre-release review (even when **0 files** are edited); OR
   - After Antigravity itself makes critical business, SQL performance, auth, or concurrency edits (> 20 lines), proactively run a fast read-only `deck_dispatch(taskKind="review", sandbox="read-only")` second-brain check before final handoff/commit.
+  - **Mandatory Test Evidence & Requirement Context**: Antigravity runs builds/tests locally before dispatching `review`, and MUST include the original requirements/acceptance criteria (in `acceptanceCriteria`) plus the exact test commands executed and their real output/results (in `brief`) so the read-only reviewer can audit requirement completeness, test coverage/validity, and code defects without executing tests itself.
 - **Deep debugging & profiling (`taskKind="debug"`, `sandbox="read-only"`)**:
   - Slow query/job profiling, cross-module root-cause tracing, or complex concurrency/stack-trace diagnosis.
 - **Batch or mechanical work (`taskKind="mechanical"`)**:

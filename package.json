@@ -8,13 +8,13 @@
     "name": "BigBlueBaby",
     "url": "https://github.com/BigBlueBaby"
   },
-  "homepage": "https://github.com/BigBlueBaby/agent-deck#readme",
+  "homepage": "https://github.com/Futurescope/agent-deck#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/BigBlueBaby/agent-deck.git"
+    "url": "https://github.com/Futurescope/agent-deck.git"
   },
   "bugs": {
-    "url": "https://github.com/BigBlueBaby/agent-deck/issues"
+    "url": "https://github.com/Futurescope/agent-deck/issues"
   },
   "keywords": [
     "antigravity",

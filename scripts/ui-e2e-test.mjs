@@ -173,9 +173,13 @@ function buildMockData() {
         defaultCustomPromptId: "",
         defaultCustomText: "",
         customPrompts: [],
+        snippets: [],
       },
       modelProfiles: {},
-      runtimes: { codex: { enabled: true, executablePath: "", codexHome: "" }, claude: { enabled: false, executablePath: "" } },
+      runtimes: {
+        codex: { enabled: true, executablePath: "", codexHome: "" },
+        claude: { enabled: false, executablePath: "", defaultModel: "sonnet", defaultEffort: "high" },
+      },
       providers: {
         codexPlus: { enabled: true },
         magpie: { enabled: true, baseUrl: "http://127.0.0.1:3425/v1", apiKey: "magpie", selectedModels: ["auto/deepseek-v4.1-flash"], freeOwners: ["workbuddy", "opencode-zen-free", "trae-cn"], catalogPath: "" },
@@ -212,6 +216,10 @@ function buildMockData() {
       byModelEffort: [
         { model: "gpt-6.2-sol", reasoningEffort: "high", engine: "codex-plus", profile: "plus-high", runs: 1, turnsCount: 14, toolCallsCount: 19, inputTokens: 840000, cachedInputTokens: 798000, outputTokens: 8420, primaryQuotaDelta: 8, secondaryQuotaDelta: 2 },
         { model: "auto/deepseek-v4.1-flash", reasoningEffort: "max", engine: "magpie-free", profile: "magpie-fast", runs: 1, turnsCount: 12, toolCallsCount: 20, inputTokens: 320000, cachedInputTokens: 280000, outputTokens: 6100, primaryQuotaDelta: null, secondaryQuotaDelta: null },
+      ],
+      byTaskRole: [
+        { taskKind: "implement", promptLabel: "逻辑编写工程师", runs: 1, inputTokens: 840000, cachedInputTokens: 798000, outputTokens: 8420, durationMs: 85000, avgDurationMs: 85000 },
+        { taskKind: "review", promptLabel: "严格代码验收官", runs: 1, inputTokens: 320000, cachedInputTokens: 280000, outputTokens: 6100, durationMs: 60000, avgDurationMs: 60000 },
       ],
       recent: [
         { taskId: task2.id, taskTitle: task2.title, createdAt: now, round: 1, model: task2.model, reasoningEffort: "max", inputTokens: 320000, outputTokens: 6100, primaryQuotaDelta: null, secondaryQuotaDelta: null },
@@ -385,6 +393,16 @@ window.addEventListener("message", (evt) => {
             content: item.content,
           }));
         }
+        if (Array.isArray(p.prompts.snippets)) {
+          hostState.snapshot.config.prompts.snippets = p.prompts.snippets.map((item, idx) => ({
+            id: item.id || ("snip_" + Date.now().toString(36) + "_" + idx),
+            name: item.name,
+            content: item.content,
+          }));
+        }
+      }
+      if (p.runtimes?.claude) {
+        Object.assign(hostState.snapshot.config.runtimes.claude, p.runtimes.claude);
       }
       if (p.modelProfiles) {
         const nextProfiles = { ...(hostState.snapshot.config.modelProfiles || {}) };
@@ -427,7 +445,7 @@ window.addEventListener("message", (evt) => {
         releaseName: "AgentDeck v2.3.0",
         releaseNotes: "### 中文更新说明\\n- 新增 Claude Code CLI 适配器预览\\n- 优化更新弹框与双环实时剩余额度展示\\n\\n### English Notes\\n- Added Claude Code CLI adapter preview",
         publishedAt: new Date().toISOString(),
-        releaseUrl: "https://github.com/BigBlueBaby/agent-deck/releases/tag/v2.3.0",
+        releaseUrl: "https://github.com/Futurescope/agent-deck/releases/tag/v2.3.0",
         checkedAt: new Date().toISOString(),
         error: "",
       };
@@ -597,7 +615,7 @@ async function main() {
     const assertNoHorizontalOverflow = async (label) => {
       const overflows = await evalFrame(`
         const bad = [];
-        const candidates = [doc.documentElement, doc.body, ...doc.querySelectorAll("aside, .task-sidebar, .task-list, nav, .rail, header, .view-header, .shell, .workspace, .task-detail, .global-view, .view-scroll, .global-grid, .setup-columns, .setup-col, .prompts-card, .model-profiles-card, .task-routes-card, .panel, [data-plugin-health], [data-plugin-health] + .facts, [data-plugin-issue], .setting-row, .presets, .quota-rings, .responsive-table, .timeline-toolbar, .timeline-stream, .timeline-card, .timeline-card .markdown, .update-channel-form, .update-dialog[open], .update-dialog[open] .update-dialog-foot")];
+        const candidates = [doc.documentElement, doc.body, ...doc.querySelectorAll("aside, .task-sidebar, .task-list, nav, .rail, header, .view-header, .shell, .workspace, .task-detail, .global-view, .view-scroll, .global-grid, .setup-columns, .setup-col, .prompts-card, .model-profiles-card, .task-routes-card, .claude-form, .transfer-dialog[open], .panel, [data-plugin-health], [data-plugin-health] + .facts, [data-plugin-issue], .setting-row, .presets, .quota-rings, .responsive-table, .timeline-toolbar, .timeline-stream, .timeline-card, .timeline-card .markdown, .update-channel-form, .update-dialog[open], .update-dialog[open] .update-dialog-foot")];
         for (const el of candidates) {
           const st = getComputedStyle(el);
           if (st.display === "none" || el.clientWidth === 0) continue;
@@ -910,7 +928,7 @@ async function main() {
 
     // 4a. 账本汇总与明细中的空窗口都用占位符，点历史工单标题直接选中。
     const ledger = await evalFrame(`
-      doc.querySelector('.recent-runs summary').click();
+      doc.querySelector('[data-disclosure="routing:recent"] summary').click();
       const quota = row => [...row.cells].slice(-2).map(cell => cell.textContent.trim());
       return { unmeasuredSummary: quota(doc.querySelector('.ledger-table tbody tr:last-child')),
         unmeasuredRun: quota(doc.querySelector('.recent-table tbody tr:first-child')) };
@@ -1085,6 +1103,9 @@ async function main() {
     await evalFrame(`
       const form = doc.querySelector('form[data-form="model-profile"]');
       form.elements.notes.value = '主力逻辑与验收';
+      form.elements.notes.dispatchEvent(new Event('input', { bubbles: true }));
+      form.elements.reasoningEffort.value = 'xhigh';
+      form.elements.reasoningEffort.dispatchEvent(new Event('input', { bubbles: true }));
       form.elements.promptMode.value = 'system';
       form.elements.promptMode.dispatchEvent(new Event('change', { bubbles: true }));
     `);
@@ -1100,6 +1121,11 @@ async function main() {
       ["implement", "review"],
       "模型能力标签应正确保存",
     );
+    assert.equal(
+      await evalFrame(`return window.parent.__HOST__.snapshot.config.modelProfiles['codex-plus:gpt-6.2-sol'].reasoningEffort;`),
+      "xhigh",
+      "模型专属思考强度应正确保存",
+    );
 
     // 配置任务分工路由（验收角色 -> 按能力匹配 + 系统提示词）
     await evalFrame(`
@@ -1111,12 +1137,54 @@ async function main() {
     await sleep(250);
     assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.routing.taskRoutes.review.target;`), "capability");
     assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.routing.taskRoutes.review.promptId;`), "code_review");
+    // 新建复用片段并测试导出/导入弹窗脱敏过滤
+    await evalFrame(`doc.querySelector('[data-disclosure="prompts:snippets"] summary').click();`);
+    await clickFrame('[data-action="add-snippet"]');
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="snippet-editor"]');
+      form.elements.name.value = 'strict-scope';
+      form.elements.content.value = 'Edit only {{allowedPaths}}.';
+      form.requestSubmit();
+    `);
+    await sleep(200);
+    assert.ok(await evalFrame(`return doc.querySelector('.snippet-list').innerText.includes('strict-scope');`), "新建复用片段应显示在列表中");
+
+    // 测试 Claude Code CLI 表单保存
+    await evalFrame(`
+      const form = doc.querySelector('form[data-form="claude-runtime"]');
+      form.elements.defaultModel.value = 'opus';
+      form.elements.defaultEffort.value = 'xhigh';
+      form.elements.enabled.checked = true;
+      form.requestSubmit();
+    `);
+    await sleep(200);
+    assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.runtimes.claude.enabled;`), true);
+    assert.equal(await evalFrame(`return window.parent.__HOST__.snapshot.config.runtimes.claude.defaultModel;`), "opus");
+
+    // 测试导入弹窗过滤 providers / apiKey 并正常导入脱敏配置
+    await clickFrame('[data-action="import-config"]');
+    await evalFrame(`
+      const dlg = doc.querySelector('dialog.transfer-dialog');
+      dlg.querySelector('[data-transfer-json]').value = JSON.stringify({
+        format: 'agent-deck-profile',
+        providers: { custom: [{ apiKey: 'sk-should-be-dropped' }] },
+        prompts: { defaultMode: 'system', defaultPresetId: 'code_review', snippets: [{ name: 'imp', content: 'Keep minimal diff.' }] },
+      });
+      dlg.querySelector('[data-transfer="validate"]').click();
+    `);
+    await sleep(100);
+    assert.ok(await evalFrame(`return doc.querySelector('[data-transfer-preview]').innerText.includes('1 个复用片段');`));
+    await evalFrame(`doc.querySelector('[data-transfer="apply"]').click();`);
+    await sleep(200);
+    assert.ok(!await evalFrame(`return JSON.stringify(window.parent.__HOST__.snapshot.config).includes('sk-should-be-dropped');`), "导入必须丢弃 apiKey / providers");
+
     // 5.2 回归验证：当任务分工路由覆盖标准/机械任务导致 routingPreview.slot === null 时，切回策略页绝不报错
     await evalFrame(`
       window.parent.__HOST__.snapshot.routingPreview[0].slot = null;
       doc.querySelector('[data-action="view"][data-id="routing"]').click();
     `);
     await sleep(250);
+    assert.ok(await evalFrame(`return Boolean(doc.querySelector('[data-disclosure="routing:by-role"]'));`), "账本应包含按任务分工与提示词汇总折叠区");
     const nullSlotCheck = await evalFrame(`
       const row = doc.querySelector('[data-routing-preview="standard"]');
       return { exists: Boolean(row), text: row?.innerText || "" };
@@ -1186,7 +1254,7 @@ async function main() {
     await clickFrame(copySelector);
     const proof = await evalFrame(`return doc.defaultView.__copyProof;`);
     assert.ok(proof.modal && proof.readOnly, "降级选区必须位于打开的 dialog 内且为只读");
-    assert.ok(proof.value.includes("https://github.com/BigBlueBaby/agent-deck"));
+    assert.ok(proof.value.includes("https://github.com/Futurescope/agent-deck"));
     assert.equal(proof.selected, proof.value, "降级复制必须选中整段升级指令");
     assert.equal(proof.result, true, "真实浏览器原生 execCommand 必须返回成功");
     assert.equal(proof.events, 1, "真实浏览器应派发 copy 事件");

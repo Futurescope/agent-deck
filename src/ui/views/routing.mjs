@@ -239,10 +239,23 @@ function taskRoutingCard(ctx) {
   </section>`;
 }
 
-/** 消耗账本保留服务端按模型、强度和供应商的分组，以及最近 20 轮记录。 */
+/** 格式化毫秒耗时为简洁可读文本。 */
+function formatDuration(ms) {
+  const num = Number(ms);
+  if (!Number.isFinite(num) || num <= 0) return "—";
+  if (num < 1000) return `${Math.round(num)}ms`;
+  const sec = num / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return rem ? `${min}m ${rem}s` : `${min}m`;
+}
+
+/** 消耗账本保留服务端按模型、强度和供应商的分组、按分工提示词分组，以及最近 20 轮记录。 */
 function ledgerCard({ t, fmt, snapshot }) {
   const usage = snapshot.usage;
   const general = usage?.byModelEffort ?? [];
+  const byRole = usage?.byTaskRole ?? [];
   const recent = (usage?.recent ?? []).slice(0, 20);
   const labels = ["modelEffort", "runs", "input", "output", "cache", "quota5", "quota7"].map((key) => t(key));
   const rows = general.map((row) => [
@@ -250,6 +263,15 @@ function ledgerCard({ t, fmt, snapshot }) {
     fmt.number(row.runs), fmt.number(row.inputTokens), fmt.number(row.outputTokens),
     fmt.percent(row.inputTokens > 0 ? row.cachedInputTokens / row.inputTokens * 100 : null),
     fmt.percent(row.primaryQuotaDelta), fmt.percent(row.secondaryQuotaDelta),
+  ]);
+  const roleRows = byRole.map((row) => [
+    `<strong>${esc(t(`taskRole_${row.taskKind}`))}</strong>`,
+    esc(row.promptLabel || t("promptNativeShort")),
+    fmt.number(row.runs),
+    fmt.number(row.inputTokens),
+    fmt.number(row.outputTokens),
+    fmt.percent(row.inputTokens > 0 ? row.cachedInputTokens / row.inputTokens * 100 : null),
+    formatDuration(row.avgDurationMs),
   ]);
   const recentRows = recent.map((row) => {
     const title = esc(row.taskTitle || row.taskId || "—");
@@ -264,6 +286,8 @@ function ledgerCard({ t, fmt, snapshot }) {
   });
   return `<section class="card panel full" data-scroll-anchor="ledger"><h2>${icon("terminal", 17)}${esc(t("ledger"))}</h2>
     ${general.length ? table(labels, rows, "ledger-table") : empty(t("empty"))}
+    ${byRole.length ? disclosure("routing:by-role", esc(t("byTaskRoleRuns", byRole.length)),
+      table([t("colTaskRole"), t("colActivePrompt"), t("runs"), t("input"), t("output"), t("cache"), t("avgDuration")], roleRows, "role-ledger-table"), "recent-runs") : ""}
     ${recent.length ? disclosure("routing:recent", esc(t("recentRuns", recent.length)),
       table(["task", "modelEffort", "input", "output", "quota5", "quota7"].map((key) => t(key)), recentRows, "recent-table"), "recent-runs") : ""}
   </section>`;

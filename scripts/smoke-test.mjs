@@ -26,12 +26,13 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { buildDefaultConfig, loadConfig, saveConfig, sanitizeConfigForClient } from "../src/core/config_store.mjs";
 import { DeckDb } from "../src/core/db.mjs";
 import { CodexAdapter, DeckRunner, isWindowsSandboxLockFailure, providerSecrets, summarizeCodexFailure } from "../src/adapters/codex_adapter.mjs";
+import { ClaudeAdapter } from "../src/adapters/claude_adapter.mjs";
 import { captureBaseline, collectChangesAfterRun, revertSingleFileChange } from "../src/core/git_snapshot.mjs";
 import { previewRoutingMatrix, previewTaskRoutingMatrix, resolveRoutingDecision } from "../src/core/router.mjs";
-import { resolveCodexPrompt } from "../src/prompts/presets.mjs";
+import { renderPromptTemplate, resolveCodexPrompt } from "../src/prompts/presets.mjs";
 import { buildFallbackPolicy } from "../src/core/model_policy.mjs";
 import { createTarGz, extractTarGz } from "../src/core/tar_bundle.mjs";
-import { buildCandidateUrls, checkForUpdates, compareVersions, getCachedUpdateStatus, getInstallState, installUpdate, normalizeMirrorPrefix, readPackageVersion } from "../src/core/updater.mjs";
+import { buildCandidateUrls, checkForUpdates, compareVersions, getCachedUpdateStatus, getInstallState, installUpdate, normalizeMirrorPrefix, normalizeUpdateRepo, readPackageVersion } from "../src/core/updater.mjs";
 import { buildPluginHealth } from "../src/server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -621,8 +622,8 @@ async function testSelfUpdate(tmpBase, atom) {
 
     // 5. 镜像同时修改清单和安装包时，必须凭 GitHub 独立摘要拒绝伪造清单。
     const official = {
-      ...options, downloadUrl: `https://github.com/BigBlueBaby/agent-deck/releases/download/v${targetVersion}/${assetName}`,
-      checksumUrl: `https://github.com/BigBlueBaby/agent-deck/releases/download/v${targetVersion}/SHA256SUMS.txt`,
+      ...options, downloadUrl: `https://github.com/Futurescope/agent-deck/releases/download/v${targetVersion}/${assetName}`,
+      checksumUrl: `https://github.com/Futurescope/agent-deck/releases/download/v${targetVersion}/SHA256SUMS.txt`,
     };
     const forged = `${createHash("sha256").update(tampered).digest("hex")}  ${assetName}\n`;
     const originalFetch = globalThis.fetch;
@@ -631,7 +632,7 @@ async function testSelfUpdate(tmpBase, atom) {
     globalThis.fetch = async (url) => {
       seen.push(url);
       if ([official.downloadUrl, official.checksumUrl].includes(url)) return new Response("", { status: 503 });
-      if (url === `https://api.github.com/repos/BigBlueBaby/agent-deck/releases/tags/v${targetVersion}`) {
+      if (url === `https://api.github.com/repos/Futurescope/agent-deck/releases/tags/v${targetVersion}`) {
         return apiReachable ? Response.json({ assets: [{ name: assetName, digest: `sha256:${sha}`, browser_download_url: official.downloadUrl }] })
           : new Response("", { status: 503 });
       }
@@ -776,7 +777,7 @@ async function testCodexPromptsAndTaskRouting(tmpBase) {
     ],
   };
   cfg.modelProfiles = {
-    "codex-plus:gpt-6.2-sol": { capabilities: ["implement"], notes: "主力", promptMode: "custom", promptId: "p_model", customPrompt: "" },
+    "codex-plus:gpt-6.2-sol": { capabilities: ["implement"], notes: "主力", reasoningEffort: "medium", promptMode: "custom", promptId: "p_model", customPrompt: "" },
     "magpie:auto/deepseek-v4.1-flash": { capabilities: ["review", "mechanical"], notes: "快审", promptMode: "inherit", promptId: "", customPrompt: "" },
   };
   cfg.routing.taskRoutes = {
@@ -820,6 +821,9 @@ async function testCodexPromptsAndTaskRouting(tmpBase) {
   assert.equal(capDecision.model, "auto/deepseek-v4.1-flash");
   assert.equal(capDecision.promptContent, "CUSTOM_REVIEW_PROMPT");
   assert.equal(capDecision.promptSource, "task_route");
+  // 模型画像中的思考强度覆盖默认槽位档位
+  const modelEffortDecision = resolveRoutingDecision({ taskKind: "implement" }, { config: routingCfg, quota: qHealthy, policy });
+  assert.equal(modelEffortDecision.reasoningEffort, "medium");
   const pinnedDecision = resolveRoutingDecision({ taskKind: "debug" }, { config: routingCfg, quota: qHealthy, policy });
   assert.equal(pinnedDecision.provider, "codex-plus");
   assert.equal(pinnedDecision.model, "gpt-6.2-astra");
@@ -852,6 +856,94 @@ async function testCodexPromptsAndTaskRouting(tmpBase) {
   await adapter.run(baseTask, "hello", false, { config: cfg, promptContent: "INJECTED_PROMPT_TEXT" });
   const customArgs = JSON.parse(fs.readFileSync(argvLog, "utf8"));
   assert.ok(customArgs.some((arg) => arg === 'developer_instructions="INJECTED_PROMPT_TEXT"'), "自定义/预设提示词必须通过 -c developer_instructions 注入");
+
+  // 4. 验证模板变量、复用片段递归保护及未知占位符保留
+  const rendered = renderPromptTemplate(
+    "Repo={{repoName}} Kind={{taskKind}} {{snippet:boundary}} Keep={{unknownVar}}",
+    {
+      task: { repoPath: path.join(tmpBase, "demo-repo"), taskKind: "review" },
+      snippets: [
+        { id: "s1", name: "boundary", content: "Scope={{sandbox}} {{snippet:boundary}}" },
+      ],
+    },
+  );
+  assert.ok(rendered.includes("Repo=demo-repo"));
+  assert.ok(rendered.includes("Kind=review"));
+  assert.ok(rendered.includes("Scope="));
+  assert.ok(rendered.includes("Keep={{unknownVar}}"));
+
+  // 5. 验证 Claude Code CLI 适配器事件转换、参数装配与路由
+  const claudeAdapter = new ClaudeAdapter();
+  const parsed = claudeAdapter.parseEvent({
+    type: "assistant",
+    message: {
+      content: [
+        { type: "thinking", thinking: "hmm" },
+        { type: "tool_use", name: "Edit", input: { file_path: "src/a.js" } },
+        { type: "text", text: "Done editing" },
+      ],
+    },
+  });
+  assert.deepEqual(parsed.map((e) => e.type), ["reasoning", "file_change", "agent_message"]);
+  assert.deepEqual(parsed[1].files, ["src/a.js"]);
+  const claudeResult = claudeAdapter.parseEvent({
+    type: "result",
+    is_error: false,
+    result: "All checks passed",
+    usage: { input_tokens: 120, cache_read_input_tokens: 40, output_tokens: 30 },
+  });
+  assert.equal(claudeResult.at(-1).type, "turn.completed");
+  assert.equal(claudeResult.at(-1).usage.cachedInputTokens, 40);
+
+  const claudeCli = path.join(tmpBase, "claude-argv-cli.mjs");
+  const claudeLog = path.join(tmpBase, "claude-argv.json");
+  fs.writeFileSync(claudeCli, `
+    import fs from "node:fs";
+    fs.writeFileSync(${JSON.stringify(claudeLog)}, JSON.stringify(process.argv.slice(2)), "utf8");
+    process.stdin.resume();
+    process.stdin.on("end", () => {
+      process.stdout.write(JSON.stringify({ type: "system", session_id: "sess_1" }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: "ok", usage: { input_tokens: 10, output_tokens: 5 } }) + "\\n");
+    });
+  `, "utf8");
+  claudeAdapter.detect = async () => ({ available: true, isJsEntry: true, executablePath: claudeCli });
+  const claudeOutcome = await claudeAdapter.run(
+    { title: "Claude 审查", adapter: "claude", provider: "claude-cli", model: "sonnet", reasoningEffort: "high", repoPath: tmpBase, sandbox: "read-only", allowedPaths: [], currentRound: 1, maxRounds: 1, codexThreadId: "sess_prev" },
+    "review please",
+    true,
+    { config: cfg, promptContent: "STRICT_CLAUDE_REVIEW" },
+  );
+  assert.equal(claudeOutcome.code, 0);
+  const claudeArgs = JSON.parse(fs.readFileSync(claudeLog, "utf8"));
+  for (const flag of ["-p", "--output-format", "stream-json", "--verbose", "--model", "sonnet", "--effort", "high", "--append-system-prompt", "STRICT_CLAUDE_REVIEW", "--tools", "Read,Glob,Grep", "--resume", "sess_prev"]) {
+    assert.ok(claudeArgs.includes(flag), `Claude CLI 参数缺少 ${flag}: ${JSON.stringify(claudeArgs)}`);
+  }
+  const claudeCfg = structuredClone(routingCfg);
+  claudeCfg.runtimes.claude = { enabled: true, executablePath: "", defaultModel: "sonnet", defaultEffort: "high" };
+  const claudeDecision = resolveRoutingDecision({ provider: "claude-cli", model: "opus", taskKind: "review" }, { config: claudeCfg, quota: qHealthy, policy });
+  assert.equal(claudeDecision.adapter, "claude");
+  assert.equal(claudeDecision.channelKind, "claude-cli");
+
+  // 6. 验证 updateRepo 归一化与非空非法值校验
+  assert.equal(normalizeUpdateRepo("Futurescope/agent-deck"), "Futurescope/agent-deck");
+  assert.equal(normalizeUpdateRepo("bad repo/!!"), "");
+  assert.throws(() => saveConfig(undefined, { ui: { updateRepo: "invalid/repo/extra" } }), /updateRepoInvalid/);
+
+  // 7. 验证用量账本 byTaskRole 分组聚合
+  const roleDb = new DeckDb(path.join(tmpBase, "role-ledger"));
+  try {
+    roleDb.createTask({ id: "tr1", title: "Review A", repoPath: tmpBase, taskKind: "review", promptLabel: "代码审查工程师", status: "done" });
+    roleDb.addUsage({ taskId: "tr1", round: 1, model: "gpt-6.3-astra", inputTokens: 100, cachedInputTokens: 50, outputTokens: 20, durationMs: 4000 });
+    roleDb.addUsage({ taskId: "tr1", round: 2, model: "gpt-6.3-astra", inputTokens: 200, cachedInputTokens: 100, outputTokens: 30, durationMs: 6000 });
+    const summary = roleDb.getUsageSummary();
+    assert.equal(summary.byTaskRole.length, 1);
+    assert.equal(summary.byTaskRole[0].taskKind, "review");
+    assert.equal(summary.byTaskRole[0].promptLabel, "代码审查工程师");
+    assert.equal(summary.byTaskRole[0].runs, 2);
+    assert.equal(summary.byTaskRole[0].avgDurationMs, 5000);
+  } finally {
+    roleDb.close();
+  }
 }
 
 async function main() {
@@ -1329,7 +1421,7 @@ async function main() {
         name: "AgentDeck v2.9.0",
         body: "## 中文更新说明\n- 新增更新弹框与双语日志",
         published_at: new Date().toISOString(),
-        html_url: "https://github.com/BigBlueBaby/agent-deck/releases/tag/v2.9.0",
+        html_url: "https://github.com/Futurescope/agent-deck/releases/tag/v2.9.0",
       }));
     });
     await new Promise((r) => mockReleaseServer.listen(0, "127.0.0.1", r));
@@ -1349,9 +1441,9 @@ async function main() {
     }
 
     // 1. 使用内存响应隔离公网，覆盖 Atom、环境覆盖、API 回退和凭据边界。
-    const atomUrl = "https://github.com/BigBlueBaby/agent-deck/releases.atom";
-    const apiUrl = "https://api.github.com/repos/BigBlueBaby/agent-deck/releases/latest";
-    const atom = `<?xml version="1.0"?><feed><entry><id>tag:github.com:release/v2.9.1</id><title>AgentDeck &amp; Precision</title><updated>2026-12-02T08:00:00Z</updated><link href="https://github.com/BigBlueBaby/agent-deck/releases/tag/v2.9.1" rel="alternate"/><content type="html">&lt;h2&gt;更新说明&lt;/h2&gt;&lt;p&gt;清晰 &amp;amp; 安全&lt;br/&gt;下一行&lt;/p&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;蓝色&lt;/strong&gt; &lt;code&gt;Codex&lt;/code&gt;&lt;/li&gt;&lt;/ul&gt;</content></entry></feed>`;
+    const atomUrl = "https://github.com/Futurescope/agent-deck/releases.atom";
+    const apiUrl = "https://api.github.com/repos/Futurescope/agent-deck/releases/latest";
+    const atom = `<?xml version="1.0"?><feed><entry><id>tag:github.com:release/v2.9.1</id><title>AgentDeck &amp; Precision</title><updated>2026-12-02T08:00:00Z</updated><link href="https://github.com/Futurescope/agent-deck/releases/tag/v2.9.1" rel="alternate"/><content type="html">&lt;h2&gt;更新说明&lt;/h2&gt;&lt;p&gt;清晰 &amp;amp; 安全&lt;br/&gt;下一行&lt;/p&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;蓝色&lt;/strong&gt; &lt;code&gt;Codex&lt;/code&gt;&lt;/li&gt;&lt;/ul&gt;</content></entry></feed>`;
     const originalFetch = globalThis.fetch;
     const savedReleaseEnv = process.env.AGENT_DECK_RELEASES_URL;
     const savedGithubToken = process.env.GITHUB_TOKEN;
@@ -1369,7 +1461,7 @@ async function main() {
       assert.equal(atomStatus.latestVersion, "2.9.1");
       assert.equal(atomStatus.releaseName, "AgentDeck & Precision");
       assert.equal(atomStatus.publishedAt, "2026-12-02T08:00:00Z");
-      assert.equal(atomStatus.releaseUrl, "https://github.com/BigBlueBaby/agent-deck/releases/tag/v2.9.1");
+      assert.equal(atomStatus.releaseUrl, "https://github.com/Futurescope/agent-deck/releases/tag/v2.9.1");
       assert.ok(atomStatus.releaseNotes.includes("## 更新说明"));
       assert.ok(atomStatus.releaseNotes.includes("清晰 & 安全\n下一行"));
       assert.ok(atomStatus.releaseNotes.includes("- **蓝色** `Codex`"));
@@ -1384,7 +1476,7 @@ async function main() {
       assert.equal(requests.at(-1).headers.Authorization, undefined);
       globalThis.fetch = async () => new Response(atom, { headers: { "Content-Type": "text/plain" } });
       assert.equal((await checkForUpdates({ force: true, releasesUrl: "http://127.0.0.1/sniff" })).latestVersion, "2.9.1");
-      const idAtom = `<feed><entry><id>tag:github.com:release/v2.9.3</id><title><![CDATA[指挥台]]></title><link rel='alternate' href='https://github.com/BigBlueBaby/agent-deck/releases'/><content type='html'><![CDATA[<h1>日志</h1><p>${"说明".repeat(4500)}</p><script>doNotKeep()</script>]]></content></entry></feed>`;
+      const idAtom = `<feed><entry><id>tag:github.com:release/v2.9.3</id><title><![CDATA[指挥台]]></title><link rel='alternate' href='https://github.com/Futurescope/agent-deck/releases'/><content type='html'><![CDATA[<h1>日志</h1><p>${"说明".repeat(4500)}</p><script>doNotKeep()</script>]]></content></entry></feed>`;
       globalThis.fetch = async () => new Response(idAtom);
       const idStatus = await checkForUpdates({ force: true, releasesUrl: "http://127.0.0.1/id" });
       assert.equal(idStatus.latestVersion, "2.9.3", "缺少 tag 链接时从 id 解析版本");

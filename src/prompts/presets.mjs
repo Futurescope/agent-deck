@@ -1,3 +1,5 @@
+import path from "node:path";
+
 /**
  * Codex CLI 提示词预设、任务分工角色、模型能力标签与提示词解析器。
  * 优先级（高 → 低）：
@@ -242,8 +244,65 @@ function resolveConfiguredEntry(entry, customPrompts, source) {
   return null;
 }
 
+export const PROMPT_TEMPLATE_VARS = [
+  "taskTitle",
+  "taskKind",
+  "tier",
+  "sandbox",
+  "repoName",
+  "allowedPaths",
+  "acceptanceCriteria",
+];
+
 /**
- * 按严格优先级解析本次 Codex CLI 执行实际使用的提示词。
+ * 展开提示词中的复用片段 `{{snippet:名称或ID}}` 与内置任务变量 `{{var}}`。
+ * 片段最多递归展开 2 层以防循环引用；未知占位符保持原样，避免误伤提示词内的代码模板。
+ *
+ * @param {string} content 原始提示词正文
+ * @param {{ task?: object, snippets?: Array<object> }} [context] 渲染上下文
+ * @returns {string}
+ */
+export function renderPromptTemplate(content, { task = {}, snippets = [] } = {}) {
+  let text = typeof content === "string" ? content : "";
+  if (!text) return "";
+
+  const list = Array.isArray(snippets) ? snippets : [];
+  if (list.length > 0 && text.includes("{{snippet:")) {
+    const byKey = new Map();
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const body = String(item.content || "").trim();
+      if (!body) continue;
+      const id = String(item.id || "").trim();
+      const name = String(item.name || "").trim();
+      if (id) byKey.set(id, body);
+      if (name) byKey.set(name, body);
+    }
+    for (let depth = 0; depth < 2 && text.includes("{{snippet:"); depth++) {
+      const next = text.replace(/\{\{\s*snippet\s*:\s*([^{}]+?)\s*\}\}/g, (match, rawKey) => {
+        const key = String(rawKey || "").trim();
+        return byKey.has(key) ? byKey.get(key) : match;
+      });
+      if (next === text) break;
+      text = next;
+    }
+  }
+
+  const vars = {
+    taskTitle: String(task?.title || ""),
+    taskKind: String(task?.taskKind || ""),
+    tier: String(task?.tier || ""),
+    sandbox: String(task?.sandbox || ""),
+    repoName: task?.repoPath ? path.basename(String(task.repoPath)) : "",
+    allowedPaths: Array.isArray(task?.allowedPaths) ? task.allowedPaths.join(", ") : "",
+    acceptanceCriteria: String(task?.acceptanceCriteria || ""),
+  };
+  return text.replace(/\{\{\s*(taskTitle|taskKind|tier|sandbox|repoName|allowedPaths|acceptanceCriteria)\s*\}\}/g,
+    (_, key) => vars[key]);
+}
+
+/**
+ * 按严格优先级解析本次执行实际使用的提示词。
  * 若引用的自定义提示词已删除，平滑降级到下一层级，最终兜底 system_default。
  *
  * @param {object} options 解析参数
@@ -254,37 +313,48 @@ export function resolveCodexPrompt({
   provider = "",
   model = "",
   taskKind = "implement",
+  task = null,
   explicitPromptMode = "",
   explicitPromptId = "",
   explicitCustomPrompt = "",
 } = {}) {
   const promptsCfg = config?.prompts ?? {};
   const customPrompts = Array.isArray(promptsCfg.customPrompts) ? promptsCfg.customPrompts : [];
+  const finalize = (result) => {
+    if (!result.content) return result;
+    if (task || (Array.isArray(promptsCfg.snippets) && promptsCfg.snippets.length > 0)) {
+      return {
+        ...result,
+        content: renderPromptTemplate(result.content, { task: task ?? { taskKind }, snippets: promptsCfg.snippets }),
+      };
+    }
+    return result;
+  };
 
   // 1. 单次派单显式覆盖
   const inlineExplicit = typeof explicitCustomPrompt === "string" ? explicitCustomPrompt.trim() : "";
   if (inlineExplicit) {
-    return {
+    return finalize({
       mode: "custom",
       promptId: "",
       label: "自定义提示词",
       source: "explicit",
       content: inlineExplicit,
-    };
+    });
   }
   if (explicitPromptId) {
     const savedCustom = findCustomPrompt(customPrompts, explicitPromptId);
     if (savedCustom) {
-      return {
+      return finalize({
         mode: "custom",
         promptId: savedCustom.id,
         label: savedCustom.name,
         source: "explicit",
         content: String(savedCustom.content).trim(),
-      };
+      });
     }
     if (Object.hasOwn(SYSTEM_PROMPT_PRESETS, explicitPromptId)) {
-      return systemResult(explicitPromptId, "explicit");
+      return finalize(systemResult(explicitPromptId, "explicit"));
     }
   }
   if (explicitPromptMode === "system") {
@@ -294,7 +364,7 @@ export function resolveCodexPrompt({
   // 2. 任务分工路由配置
   const taskRoute = config?.routing?.taskRoutes?.[taskKind];
   const fromTaskRoute = resolveConfiguredEntry(taskRoute, customPrompts, "task_route");
-  if (fromTaskRoute) return fromTaskRoute;
+  if (fromTaskRoute) return finalize(fromTaskRoute);
 
   // 3. 模型专属提示词配置（优先 provider:model，兼容仅 model 名键）
   const profiles = config?.modelProfiles && typeof config.modelProfiles === "object" ? config.modelProfiles : {};
@@ -302,30 +372,30 @@ export function resolveCodexPrompt({
   const profile = (profileKey && Object.hasOwn(profiles, profileKey) ? profiles[profileKey] : null)
     ?? (model && Object.hasOwn(profiles, model) ? profiles[model] : null);
   const fromModelProfile = resolveConfiguredEntry(profile, customPrompts, "model_profile");
-  if (fromModelProfile) return fromModelProfile;
+  if (fromModelProfile) return finalize(fromModelProfile);
 
   // 4. 全局默认提示词配置
   if (promptsCfg.defaultMode === "custom") {
     const savedDefault = findCustomPrompt(customPrompts, promptsCfg.defaultCustomPromptId);
     if (savedDefault) {
-      return {
+      return finalize({
         mode: "custom",
         promptId: savedDefault.id,
         label: savedDefault.name,
         source: "global_default",
         content: String(savedDefault.content).trim(),
-      };
+      });
     }
     const inlineDefault = String(promptsCfg.defaultCustomText || "").trim();
     if (inlineDefault) {
-      return {
+      return finalize({
         mode: "custom",
         promptId: "",
         label: "自定义提示词",
         source: "global_default",
         content: inlineDefault,
-      };
+      });
     }
   }
-  return systemResult(promptsCfg.defaultPresetId, "global_default");
+  return finalize(systemResult(promptsCfg.defaultPresetId, "global_default"));
 }

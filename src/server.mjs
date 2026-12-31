@@ -17,7 +17,7 @@ import { previewRoutingMatrix, previewTaskRoutingMatrix } from "./core/router.mj
 import { getLatestCodexQuota, readAntigravityTaskTelemetry, readAntigravityWindowStats, readCodexThreadTelemetry } from "./core/telemetry.mjs";
 import { checkForUpdates, getCachedUpdateStatus, getInstallState, installUpdate, readPackageVersion } from "./core/updater.mjs";
 import { listGuardrailPresets } from "./guardrails/presets.mjs";
-import { listModelCapabilities, listSystemPromptPresets, listTaskRoles } from "./prompts/presets.mjs";
+import { listModelCapabilities, listSystemPromptPresets, listTaskRoles, PROMPT_TEMPLATE_VARS } from "./prompts/presets.mjs";
 import { resolveCodexHome } from "./providers/codex_plus.mjs";
 import { detectAllProviders, testOpenAICompatProvider } from "./providers/openai_compat.mjs";
 import { discoverMagpieModels } from "./providers/magpie_gateway.mjs";
@@ -41,7 +41,11 @@ const slotOverride = z.union([z.string().max(350), z.object({
   provider: id.optional(), model: id, reasoningEffort: z.string().max(20).optional(), effort: z.string().max(20).optional(),
 }).strict()]);
 const runtimePatch = z.object({
-  enabled: z.boolean().optional(), executablePath: z.string().max(4096).optional(), codexHome: z.string().max(4096).optional(),
+  enabled: z.boolean().optional(),
+  executablePath: z.string().max(4096).optional(),
+  codexHome: z.string().max(4096).optional(),
+  defaultModel: z.string().max(120).optional(),
+  defaultEffort: z.string().max(20).optional(),
 }).strict();
 const taskRoutePatch = z.object({
   target: z.string().max(350).optional(),
@@ -55,11 +59,17 @@ const customPromptInput = z.object({
   description: z.string().max(300).optional(),
   content: z.string().min(1).max(12_000),
 }).strict();
+const promptSnippetInput = z.object({
+  id: z.string().max(120).optional(),
+  name: z.string().min(1).max(60),
+  content: z.string().min(1).max(4_000),
+}).strict();
 const modelProfilePatch = z.union([
   z.null(),
   z.object({
     capabilities: z.array(z.string().min(1).max(40)).max(20).optional(),
     notes: z.string().max(300).optional(),
+    reasoningEffort: z.string().max(20).optional(),
     promptMode: z.enum(["inherit", "system", "custom"]).optional(),
     promptId: z.string().max(160).optional(),
     customPrompt: z.string().max(12_000).optional(),
@@ -71,6 +81,7 @@ const configPatch = z.object({
     sidebarCollapsed: z.boolean().optional(), quotaDisplayMode: z.enum(["remaining", "used"]).optional(),
     autoCheckUpdates: z.boolean().optional(), dismissedUpdateVersion: z.string().max(40).optional(),
     updateMirrorMode: z.enum(["auto", "direct", "mirror"]).optional(), customUpdateMirror: z.string().max(512).optional(),
+    updateRepo: z.string().max(120).optional(),
     pollRunningMs: z.number().int().positive().optional(), pollIdleMs: z.number().int().positive().optional(),
   }).strict().optional(),
   routing: z.object({
@@ -97,6 +108,7 @@ const configPatch = z.object({
     defaultCustomPromptId: z.string().max(160).optional(),
     defaultCustomText: z.string().max(12_000).optional(),
     customPrompts: z.array(customPromptInput).max(50).optional(),
+    snippets: z.array(promptSnippetInput).max(30).optional(),
   }).strict().optional(),
   modelProfiles: z.record(z.string().min(1).max(320), modelProfilePatch)
     .refine((obj) => Object.keys(obj).length <= 200, "modelProfiles limit exceeded").optional(),
@@ -172,6 +184,7 @@ function fitToolResult(value, appOnly, isError = false, opensApp = false) {
   value.messages = value.messages?.slice(-20).map((message) => ({ ...message, content: message.content?.slice(0, 900) }));
   if (value.tasks) value.tasks = value.tasks.slice(0, 12);
   if (value.usage?.byModelEffort) value.usage.byModelEffort = value.usage.byModelEffort.slice(0, 30);
+  if (value.usage?.byTaskRole) value.usage.byTaskRole = value.usage.byTaskRole.slice(0, 30);
   if (value.modelPolicy?.eligibleModels) value.modelPolicy.eligibleModels = value.modelPolicy.eligibleModels.slice(0, 40);
   if (Array.isArray(value.promptPresets)) {
     value.promptPresets = value.promptPresets.map((preset) => ({ ...preset, content: "" }));
@@ -360,7 +373,7 @@ export function createDeckServer({ dataDir }) {
       generatedAt: nowIso(),
       appVersion: APP_VERSION,
       pluginHealth: getPluginHealth(config),
-      updateStatus: getCachedUpdateStatus(APP_VERSION),
+      updateStatus: getCachedUpdateStatus(APP_VERSION, undefined, config.ui.updateRepo || undefined),
       updateInstall: getInstallState(),
       selectedTaskId: selected?.id ?? "",
       tasks: tasks.map(taskCard), selectedTask: selected ?? null,
@@ -374,6 +387,7 @@ export function createDeckServer({ dataDir }) {
       taskRoutingPreview: previewTaskRoutingMatrix({ config, quota: liveCodexQuota, policy }),
       modelPolicy: policy, config: sanitizeConfigForClient(config), guardrailPresets: listGuardrailPresets(),
       promptPresets: listSystemPromptPresets(), taskRoles: listTaskRoles(), modelCapabilities: listModelCapabilities(),
+      promptTemplateVars: PROMPT_TEMPLATE_VARS,
       messages,
       events: selected ? db.listRecentEvents(selected.id, 60) : [],
       fileChanges: selected ? db.listFileChanges(selected.id) : [],
@@ -518,7 +532,7 @@ export function createDeckServer({ dataDir }) {
       if (updates?.magpie?.apiKey?.includes("••••")) delete updates.magpie.apiKey;
       if (updates?.custom) {
         const previous = new Map(getConfig().providers.custom.map((item) => [item.id, item]));
-        const reservedIds = new Set(["auto", "plus", "codex", "codexPlus", "codex-plus", "openai", "magpie",
+        const reservedIds = new Set(["auto", "plus", "codex", "codexPlus", "codex-plus", "claude", "claude-cli", "claude-code", "openai", "magpie",
           "plus-high", "plus-clean", "plus-flagship", "magpie-fast"]);
         const seen = new Set();
         updates.custom = updates.custom.map((item) => {
@@ -543,7 +557,12 @@ export function createDeckServer({ dataDir }) {
     }, appRead);
   /** 启动检查、手动检查与安装共用设置中的下载通道。 */
   function updateOptions(config = getConfig()) {
-    return { currentVersion: APP_VERSION, mirrorMode: config.ui.updateMirrorMode, customMirror: config.ui.customUpdateMirror };
+    return {
+      currentVersion: APP_VERSION,
+      repo: config.ui.updateRepo || undefined,
+      mirrorMode: config.ui.updateMirrorMode,
+      customMirror: config.ui.customUpdateMirror,
+    };
   }
 
   register("ui_check_update", "检查 GitHub Releases 最新版本并返回更新日志", {

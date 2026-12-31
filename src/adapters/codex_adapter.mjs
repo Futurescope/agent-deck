@@ -5,11 +5,12 @@ import { createHash } from "node:crypto";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { BaseAdapter } from "./base_adapter.mjs";
+import { ClaudeAdapter } from "./claude_adapter.mjs";
 import { startChatBridge } from "./chat_bridge.mjs";
 import { detectCodexRuntime } from "../providers/codex_plus.mjs";
 import { gatewayUrl } from "../providers/magpie_gateway.mjs";
 import { buildGuardrailInstructions } from "../guardrails/presets.mjs";
-import { resolveCodexPrompt } from "../prompts/presets.mjs";
+import { renderPromptTemplate, resolveCodexPrompt } from "../prompts/presets.mjs";
 import { createId, nowIso } from "../core/db.mjs";
 import { captureBaseline, collectChangesAfterRun } from "../core/git_snapshot.mjs";
 import { resolveRoutingDecision, normalizeProvider } from "../core/router.mjs";
@@ -287,14 +288,18 @@ export class CodexAdapter extends BaseAdapter {
     if (callbacks.signal?.aborted) return { code: null, signal: "cancelled", turnFailed: false };
     const provider = callbacks.providerConfig ?? {};
     const prompt = this.buildPrompt(task, brief, isResume, config.guardrails);
-    const developerPrompt = typeof callbacks.promptContent === "string"
+    const rawDeveloperPrompt = typeof callbacks.promptContent === "string"
       ? callbacks.promptContent.trim()
       : resolveCodexPrompt({
           config,
           provider: task.provider,
           model: task.model,
           taskKind: task.taskKind,
+          task,
         }).content;
+    const developerPrompt = rawDeveloperPrompt
+      ? renderPromptTemplate(rawDeveloperPrompt, { task, snippets: config.prompts?.snippets })
+      : "";
     const args = ["exec", "--json", "--skip-git-repo-check", `--model=${task.model}`,
       "-c", `sandbox_mode=${tomlString(task.sandbox)}`, "-c", 'approval_policy="never"'];
     if (task.reasoningEffort) args.push("-c", `model_reasoning_effort=${tomlString(task.reasoningEffort)}`);
@@ -500,11 +505,14 @@ export function assertWorkspaceIdle(db, repoPath) {
 const preference = { none: "high", minimal: "high", low: "high", medium: "high", high: "xhigh" };
 
 export class DeckRunner {
-  constructor({ db, getConfig, getPolicy, adapter = new CodexAdapter() }) {
+  constructor({ db, getConfig, getPolicy, adapter, adapters }) {
     this.db = db;
     this.getConfig = getConfig;
     this.getPolicy = getPolicy;
-    this.adapter = adapter;
+    this.adapter = adapter ?? new CodexAdapter();
+    this.adapters = adapter
+      ? { codex: adapter, ...adapters }
+      : { codex: this.adapter, claude: new ClaudeAdapter(), ...adapters };
     this.running = new Map();
   }
 
@@ -669,7 +677,8 @@ export class DeckRunner {
       }, delay);
     };
     try {
-      outcome = await this.adapter.run(task, brief, isResume, {
+      const activeAdapter = this.adapters[task.adapter] ?? this.adapter;
+      outcome = await activeAdapter.run(task, brief, isResume, {
         config, providerConfig, promptContent, signal,
         onSpawn: (pid) => this.db.updateTask(id, { pid }),
         onEvent: (event) => {
@@ -708,8 +717,8 @@ export class DeckRunner {
     }
     const changes = collectRoundChanges(false);
     const hashes = Object.fromEntries(changes.map((change) => [change.filePath, workspaceFingerprint(task.repoPath, change.filePath)]));
-    const telemetry = readCodexThreadTelemetry(threadId, config, { fresh: !isResume });
     const codexPlus = task.provider === "codex-plus";
+    const telemetry = task.adapter === "claude" ? null : readCodexThreadTelemetry(threadId, config, { fresh: !isResume });
     const quotaDelta = (key) => {
       if (!codexPlus) return null;
       const after = telemetry?.quota?.[key];
